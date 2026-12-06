@@ -104,12 +104,37 @@ def _coerce_level(value: str | None, score: float) -> BaselineLevel:
 
 
 def _today_progress(training_id: int, today: date) -> tuple[int, int]:
-    """Return ``(completed_count, total_tasks)`` for ``today``'s daily log."""
+    """Return ``(completed, total)`` for ``today``。
+
+    事实源优先：Vue 全链路写 ``plan_items``（practiced_at / due_date），从不写
+    daily_logs——旧实现只读 daily_logs，导致新模型训练的「今日/坚持」恒为 0
+    （2026-11-23 用户报「明明去训练了，坚持什么的都是 0」）。daily_logs 仅作
+    无计划项的旧数据（Streamlit 时代）回落。
+
+    total = 今日已练 + 今日到期未练（提前练计入已完成，逾期未练计入待办）。
+    """
+    conn = get_connection()
+    try:
+        completed = conn.execute(
+            "SELECT COUNT(*) AS n FROM plan_items "
+            "WHERE training_id = ? AND kind = 'train' AND status = 'practiced' "
+            "AND date(practiced_at, 'localtime') = ?",
+            (int(training_id), today.isoformat()),
+        ).fetchone()["n"]
+        due_planned = conn.execute(
+            "SELECT COUNT(*) AS n FROM plan_items "
+            "WHERE training_id = ? AND kind = 'train' AND status = 'planned' "
+            "AND due_date <= ?",
+            (int(training_id), today.isoformat()),
+        ).fetchone()["n"]
+    finally:
+        conn.close()
+    if completed or due_planned:
+        return int(completed), int(completed) + int(due_planned)
     logs = get_daily_logs_in_range(training_id, today, today)
-    if not logs:
-        return 0, 0
-    log = logs[0]
-    return int(log.completed_count or 0), int(log.total_tasks or 0)
+    if logs:
+        return int(logs[0].completed_count or 0), int(logs[0].total_tasks or 0)
+    return 0, 0
 
 
 def _consecutive_days(training_id: int, today: date) -> int:
@@ -117,12 +142,25 @@ def _consecutive_days(training_id: int, today: date) -> int:
     window_start = today - timedelta(days=_STREAK_WINDOW_DAYS - 1)
     conn = get_connection()
     try:
+        # 事实源优先：plan_items.practiced_at（提前练/只练不判都写）
         rows = conn.execute(
-            """SELECT log_date FROM daily_logs
+            """SELECT DISTINCT date(practiced_at, 'localtime') AS d
+               FROM plan_items
+               WHERE training_id = ? AND status = 'practiced'
+                 AND practiced_at IS NOT NULL
+                 AND date(practiced_at, 'localtime') BETWEEN ? AND ?""",
+            (
+                training_id,
+                window_start.isoformat(),
+                today.isoformat(),
+            ),
+        ).fetchall()
+        # 旧数据回落：daily_logs 的完成日并集
+        rows += conn.execute(
+            """SELECT DISTINCT log_date AS d FROM daily_logs
                WHERE training_id = ?
                  AND log_date BETWEEN ? AND ?
-                 AND completed_count > 0
-               ORDER BY log_date DESC""",
+                 AND completed_count > 0""",
             (
                 training_id,
                 window_start.isoformat(),
@@ -133,9 +171,9 @@ def _consecutive_days(training_id: int, today: date) -> int:
         conn.close()
     completed = sorted(
         {
-            date.fromisoformat(row["log_date"])
+            date.fromisoformat(str(row["d"]))
             for row in rows
-            if row["log_date"] <= today.isoformat()
+            if row["d"] and str(row["d"]) <= today.isoformat()
         },
         reverse=True,
     )
@@ -353,10 +391,13 @@ def daily_activity(
     training_ids: set[int] | list[int] | None = None,
     conn: Any | None = None,
 ) -> list[dict[str, Any]]:
-    """每日作答热力（GitHub 贡献图风格的数据源）：``[{date, count}]``。
+    """每日作答热力（GitHub 贡献图风格的数据源）：``[{date, count, trainings, knowledge_points}]``。
 
-    口径：``practice_attempts`` 按**服务器本地日期**分组的逐日条数（一题一次判分
-    计 1）；返回覆盖近 ``days`` 天的连续区间（零天补 0），按日期升序。
+    口径：``practice_attempts`` 按**服务器本地日期**分组（一题一次判分计 1）：
+    ``count``=当日作答条数，``trainings``=当日有作答的去重训练数，
+    ``knowledge_points``=当日覆盖的去重知识点数（经 question_bank 按
+    (training_id, item_key) join；无题库回指的尝试不计入知识点）；返回覆盖近
+    ``days`` 天的连续区间（零天补 0），按日期升序。
     ``training_ids``：按可见训练集过滤（修跨用户热力泄漏）；None=不过滤。
     纯 SQL，只读。
     """
@@ -364,31 +405,38 @@ def daily_activity(
 
     active = conn or _connect()
     own = conn is None
+    base_sql = (
+        "SELECT date(pa.created_at, 'localtime') AS d, COUNT(*) AS n, "
+        "COUNT(DISTINCT pa.training_id) AS t, "
+        "COUNT(DISTINCT qb.knowledge_point) AS kp "
+        "FROM practice_attempts pa "
+        "LEFT JOIN question_bank qb ON qb.training_id = pa.training_id AND qb.item_key = pa.item_key "
+        "{where}GROUP BY d"
+    )
     try:
         if training_ids is not None:
             # 空集也是有效过滤（= 看不到任何训练 → 热力全 0），不能用 truthy 判断
             ids = [int(t) for t in training_ids]
             placeholders = ", ".join("?" for _ in ids)
             rows = active.execute(
-                f"SELECT date(created_at, 'localtime') AS d, COUNT(*) AS n "
-                f"FROM practice_attempts WHERE training_id IN ({placeholders}) GROUP BY d",
-                ids,
+                base_sql.format(where=f"WHERE pa.training_id IN ({placeholders}) "), ids
             ).fetchall()
         else:
-            rows = active.execute(
-                "SELECT date(created_at, 'localtime') AS d, COUNT(*) AS n "
-                "FROM practice_attempts GROUP BY d"
-            ).fetchall()
+            rows = active.execute(base_sql.format(where="")).fetchall()
     finally:
         if own:
             active.close()
-    counts = {str(r[0]): int(r[1]) for r in rows}
+    by_day = {
+        str(r[0]): {"count": int(r[1] or 0), "trainings": int(r[2] or 0), "knowledge_points": int(r[3] or 0)}
+        for r in rows
+    }
     today = date.today()
     start = today - timedelta(days=days - 1)
     out: list[dict[str, Any]] = []
     for i in range(days):
         d = (start + timedelta(days=i)).isoformat()
-        out.append({"date": d, "count": counts.get(d, 0)})
+        stats = by_day.get(d, {"count": 0, "trainings": 0, "knowledge_points": 0})
+        out.append({"date": d, **stats})
     return out
 
 

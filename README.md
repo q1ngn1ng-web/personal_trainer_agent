@@ -65,8 +65,8 @@ Trainer 把它们接成一条闭环：
 没有 key 也能启动，见[常见问题](#常见问题)）。
 
 ```bash
-git clone https://github.com/q1ngn1ng-web/trainer.git
-cd trainer
+git clone https://github.com/q1ngn1ng-web/personal_trainer_agent.git
+cd personal_trainer_agent
 
 # 1) 后端依赖（需要 uv：https://docs.astral.sh/uv/ ，已有的话 `pip install uv` 也行）
 uv venv && source .venv/bin/activate
@@ -89,7 +89,7 @@ uvicorn src.api.app:app --port 8501
 请在项目根目录执行启动命令，`.env` 才会被读到。
 
 **在中国大陆网络下**，直连 PyPI 和 npm 官方源可能极慢甚至超时，克隆也可能很慢。克隆慢时改用 SSH 地址
-`git@github.com:q1ngn1ng-web/trainer.git`；两条安装命令加上镜像：
+`git@github.com:q1ngn1ng-web/personal_trainer_agent.git`；两条安装命令加上镜像：
 
 ```bash
 uv pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple

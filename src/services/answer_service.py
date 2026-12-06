@@ -21,7 +21,7 @@ from typing import Any
 
 from src.core.plan import local_today
 from src.db.sqlite import get_connection
-from src.llm.client import DEEPSEEK_MODEL, PROMPT_REGISTRY, complete
+from src.llm.client import PROMPT_REGISTRY, complete, default_model
 from src.llm.schema import SCHEMA_REGISTRY
 from src.services import attempt_service, grading_cache, memory_service, plan_service
 from src.services.grading_service import (
@@ -377,7 +377,9 @@ def _grade_answer(context: dict[str, Any], answer: str) -> dict[str, Any]:
     # 记忆背景不进键（口径约定它不改判定）。
     prompt_version = PROMPT_REGISTRY["quiz_grade"][1]
     key = grading_cache.cache_key(
-        DEEPSEEK_MODEL,
+        # 运行时解析模型名（per-user-model-config）：按训练属主的三层配置——
+        # 未覆盖时与 env 常量同值、键不变；属主换配置后键自动变化 → 缓存失效重判
+        default_model(context.get("training_id")),
         prompt_version,
         context.get("question"),
         context.get("reference_answer"),
@@ -405,7 +407,7 @@ def _grade_answer(context: dict[str, Any], answer: str) -> dict[str, Any]:
             grading_cache.store(
                 key,
                 prompt_version,
-                DEEPSEEK_MODEL,
+                default_model(context.get("training_id")),
                 output,
                 tokens_in=result.get("tokens_in", 0),
                 tokens_out=result.get("tokens_out", 0),

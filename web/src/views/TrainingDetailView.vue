@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { BookOpen, ChevronDown, ChevronRight, Compass } from "lucide-vue-next";
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import {
   api, type AssessmentStart, type AssessmentSubmit, type PathResponse,
   type SessionSummary, type WeeklyReviewResponse,
   type BlockedSource, type QuizOutcome, type QuizState, type SourceSummary, type TodayTask, type TrainingSummary,
 } from "../api";
+import { wizardApi, type IngestProgress } from "../api_wizard";
 import Button from "../components/ui/Button.vue";
 import Badge from "../components/ui/Badge.vue";
 import { authState } from "../auth";
@@ -19,8 +20,173 @@ const trainingId = Number(route.params.id);
 
 const section = ref<"path" | "plan" | "review" | "sources" | "quiz">("path");
 const training = ref<TrainingSummary | null>(null);
+
+// 继续完成创建：先把恢复键写入再进向导——否则向导是全新第 1 步（进度丢失，
+// wizard-resume-fix）。confirmed 从资料来源步恢复；澄清中从第 1 步恢复。
+function resumeWizard() {
+  const t = training.value;
+  if (!t) return;
+  const step = t.status === "confirmed" ? 2 : 1;
+  localStorage.setItem("wizard-in-progress", JSON.stringify({ tid: t.id, step }));
+  router.push("/wizard");
+}
 const pathData = ref<PathResponse | null>(null);
 const sources = ref<SourceSummary[]>([]);
+
+// ===== 添加资料（detail-source-entry）：与向导同源端点；pending 自动轮询 =====
+const addTab = ref<"file" | "text" | "url">("file");
+const addFiles = ref<File[]>([]);
+const addTitle = ref("");
+const addContent = ref("");
+const addUrl = ref("");
+const adding = ref(false);
+const addFailed = ref<string[]>([]);
+const addProgress = ref<{ done: number; total: number; current: string } | null>(null);
+const ingestAgg = ref<IngestProgress["aggregate"] | null>(null);
+let ingestTimer: number | null = null;
+const hasPendingSource = computed(
+  () => sources.value.some((s) => s.enabled && s.parse_status === "pending")
+);
+
+function stopIngestPolling() {
+  if (ingestTimer !== null) {
+    window.clearInterval(ingestTimer);
+    ingestTimer = null;
+  }
+}
+
+async function pollIngest() {
+  try {
+    const res = await wizardApi.ingestProgress(trainingId);
+    ingestAgg.value = res.aggregate;
+    for (const row of res.sources) {
+      const cur = sources.value.find((s) => s.id === row.id);
+      if (!cur) continue;
+      cur.parse_status = row.parse_status;
+      cur.chunk_count = row.chunk_count;
+      cur.parse_error = row.parse_error;
+      cur.enabled = row.enabled ? 1 : 0;
+    }
+  } catch {
+    /* 网络抖动：下一轮再拉 */
+  }
+  if (ingestAgg.value?.all_settled) stopIngestPolling();
+}
+
+watch(hasPendingSource, (pending) => {
+  stopIngestPolling();
+  if (pending) {
+    void pollIngest();
+    ingestTimer = window.setInterval(() => void pollIngest(), 3000);
+  }
+});
+onBeforeUnmount(stopIngestPolling);
+
+function onAddFilesChange(e: Event) {
+  const input = e.target as HTMLInputElement;
+  addFiles.value = input.files ? Array.from(input.files) : [];
+  addFailed.value = [];
+}
+
+async function reloadSources() {
+  const ss = await api.sources(trainingId);
+  trainingVisibility.value = ss.training_visibility || trainingVisibility.value;
+  sources.value = ss.sources;
+}
+
+async function uploadAdd() {
+  if (!addFiles.value.length) return;
+  adding.value = true;
+  addFailed.value = [];
+  const total = addFiles.value.length;
+  let ok = 0;
+  try {
+    for (let i = 0; i < total; i++) {
+      addProgress.value = { done: i, total, current: addFiles.value[i].name };
+      try {
+        await wizardApi.uploadSource(trainingId, addFiles.value[i]);
+        ok += 1;
+      } catch (e: any) {
+        addFailed.value.push(`${addFiles.value[i].name}：${e.message || "上传失败"}`);
+      }
+    }
+    await reloadSources();
+    addFiles.value = [];
+    if (addFailed.value.length) {
+      toast(`${ok}/${total} 成功。失败：` + addFailed.value.join("；"));
+    } else {
+      toast(`已上传并解析 ${ok} 份资料`);
+    }
+  } finally {
+    addProgress.value = null;
+    adding.value = false;
+  }
+}
+
+async function addTextSource() {
+  if (!addContent.value.trim()) {
+    toast("先粘贴一些学习资料");
+    return;
+  }
+  adding.value = true;
+  try {
+    await wizardApi.addSource(trainingId, {
+      type: "text",
+      title: addTitle.value.trim() || "粘贴的资料",
+      content: addContent.value,
+    });
+    addContent.value = "";
+    addTitle.value = "";
+    await reloadSources();
+    toast("资料已添加并切片");
+  } catch (e: any) {
+    toast(e.message || "添加失败");
+  } finally {
+    adding.value = false;
+  }
+}
+
+async function addUrlSource() {
+  if (!addUrl.value.trim()) {
+    toast("先填写网址");
+    return;
+  }
+  adding.value = true;
+  try {
+    await wizardApi.addSource(trainingId, { type: "url", url: addUrl.value.trim() });
+    addUrl.value = "";
+    await reloadSources();
+    toast("网页已抓取并切片");
+  } catch (e: any) {
+    toast(e.message || "添加失败");
+  } finally {
+    adding.value = false;
+  }
+}
+
+// ===== 查看出处（question-source-trace）：切片原文弹层 =====
+const traceDialog = ref<{
+  title: string;
+  chunks: { id: number; text: string; heading_path: string; source_title: string }[];
+} | null>(null);
+const traceLoading = ref(false);
+
+async function openTrace(sources: { title: string; heading_path: string; chunk_ids: number[] }[]) {
+  const ids = sources.flatMap((s) => s.chunk_ids || []);
+  if (!ids.length) return;
+  traceLoading.value = true;
+  try {
+    const res = await api.getChunks(ids);
+    traceDialog.value = {
+      title: sources.map((s) => s.title).join("、"),
+      chunks: res.chunks,
+    };
+  } catch (e: any) {
+    toast(e.message || "查看出处失败");
+  } finally {
+    traceLoading.value = false;
+  }
+}
 
 // 可见性（change content-visibility 三档）：训练级 + 每条资料，指定人按邮箱输入
 const isOwner = computed(
@@ -227,8 +393,8 @@ async function regeneratePlan() {
   }
 }
 
-// 训练路径 = 按场次（round_index）分组的全部训练：每次训练的聚合分数
-// 由该场各题最近一次判分得分（last_score）平均而来（口径 source∈llm/quiz/rule，后端算好）
+// 训练路径 = 场次步进器 + 单场次视图：全部场次横排在顶部（带状态与聚合分），
+// 点选哪场看哪场，不再纵向堆叠。聚合分数由该场各题最近一次判分得分平均而来。
 type SessionGroup = {
   round: number;
   due: string;
@@ -238,6 +404,7 @@ type SessionGroup = {
   knowledgePoints: number;
   aggScore: number | null;
   graded: number;
+  ready: number; // 题目已生成的题数（提前生成的就绪度）
 };
 
 const sessions = computed<SessionGroup[]>(() => {
@@ -269,43 +436,103 @@ const sessions = computed<SessionGroup[]>(() => {
         knowledgePoints: new Set(items.map((r) => r.knowledge_point).filter(Boolean)).size,
         aggScore: avg == null ? null : Math.round(avg * 100),
         graded: gradedItems.length,
+        // pregeneration-scope：就绪口径排除已练/跳过项（practice-only 本就不落题，
+        // 17/19 这种分母虚高会误导用户以为题目缺失）
+        ready: items.filter((r) => r.status === "planned" && r.question).length,
+        plannedTotal: items.filter((r) => r.status === "planned").length,
       };
     });
 });
 
-const openSessions = ref<Set<number>>(new Set());
+// 当前展示的场次（单选）
+const activeSession = ref<number | null>(null);
 
-function toggleSession(round: number) {
-  const next = new Set(openSessions.value);
-  if (next.has(round)) next.delete(round);
-  else next.add(round);
-  openSessions.value = next;
+const activeGroup = computed(
+  () => sessions.value.find((g) => g.round === activeSession.value) || null,
+);
+
+function selectSession(round: number) {
+  activeSession.value = round;
 }
 
-// 去练习定位：目标题所在场次自动展开（TaskCard 的 auto-open 负责展开题目并滚动定位）
+// 去练习定位：切到目标题所在场次（TaskCard 的 auto-open 负责展开题目并滚动定位）
 watch(openPlanId, (id) => {
   if (id == null) return;
   const hit = planRounds.value.find((r) => r.plan_id === id);
-  if (hit && !openSessions.value.has(hit.round_index)) {
-    const next = new Set(openSessions.value);
-    next.add(hit.round_index);
-    openSessions.value = next;
-  }
+  if (hit) activeSession.value = hit.round_index;
 });
 
 function togglePlanCard(planId: number) {
   openPlanId.value = openPlanId.value === planId ? null : planId;
 }
 
+// 提前生成题目：后端后台逐题生成（幂等只补空题），前端轮询就绪进度
+const pregenRunning = ref(false);
+let pregenTimer = 0;
+
+const trainItems = computed(() => planRounds.value);
+const readyAll = computed(
+  () => trainItems.value.filter((r) => r.status === "planned" && r.question).length
+);
+
+function stopPregenPoll(finalToast?: string) {
+  window.clearTimeout(pregenTimer);
+  pregenRunning.value = false;
+  if (finalToast) toast(finalToast);
+}
+
+async function pollPregen(total: number, left: number) {
+  if (left <= 0) {
+    stopPregenPoll(`生成仍在后台进行（共 ${total} 题）——稍后刷新即可看到`);
+    return;
+  }
+  try {
+    const res = await api.planItems(trainingId);
+    planRounds.value = res.items;
+    if (trainItems.value.every((r) => r.question)) {
+      stopPregenPoll(`题目已全部就绪（${total} 题）`);
+      return;
+    }
+  } catch {
+    /* 轮询失败不中断：下一轮再试 */
+  }
+  pregenTimer = window.setTimeout(() => void pollPregen(total, left - 1), 3000);
+}
+
+async function pregenerate() {
+  if (pregenRunning.value) return;
+  // pregeneration-scope：只生成本场（当前选中场次）——后面的场次等滚动重组定型
+  // 后再出（错题回炉/递进覆盖进入后续题面），省 token
+  const round = activeGroup.value?.round;
+  if (round == null) {
+    toast("先选择一个场次");
+    return;
+  }
+  try {
+    const res = await api.pregenerateQuestions(trainingId, { scope: "round", round });
+    if (!res.started || !res.total) {
+      toast("本场题目已全部就绪，无需生成");
+      return;
+    }
+    pregenRunning.value = true;
+    toast(`开始生成第 ${round} 场的 ${res.total} 道题目（后台进行，可离开本页）`);
+    pregenTimer = window.setTimeout(() => void pollPregen(res.total, 40), 3000);
+  } catch (e: any) {
+    toast(e.message || "触发失败");
+  }
+}
+
+onBeforeUnmount(() => window.clearTimeout(pregenTimer));
+
 async function loadPlan() {
   planLoading.value = true;
   try {
     const res = await api.planItems(trainingId);
     planRounds.value = res.items;
-    // 默认展开第一个未完成的场次
-    if (!openSessions.value.size && sessions.value.length) {
+    // 默认选中第一个未完成的场次
+    if (activeSession.value == null && sessions.value.length) {
       const firstOpen = sessions.value.find((g) => g.status !== "done") || sessions.value[0];
-      openSessions.value = new Set([firstOpen.round]);
+      activeSession.value = firstOpen.round;
     }
   } catch (e: any) {
     toast(e.message || "计划加载失败");
@@ -586,10 +813,11 @@ const typeLabel: Record<string, string> = {
                 </span>
                 <div style="flex: 1; min-width: 0;">
                   <div style="font-size: 14px;">{{ it.title }}</div>
-                  <div v-if="it.knowledge_point" style="font-size: 12px; color: var(--faint);">{{ it.knowledge_point }}</div>
+                  <!-- ui-list-polish：类型/难度并入副标题文本 -->
+                  <div style="font-size: 12px; color: var(--faint);">
+                    {{ [it.knowledge_point, it.item_type ? (typeLabel[it.item_type] || it.item_type) : "", it.difficulty_tier ? `难度 ${it.difficulty_tier}` : ""].filter(Boolean).join(" · ") }}
+                  </div>
                 </div>
-                <span v-if="it.item_type" class="badge gray">{{ typeLabel[it.item_type] || it.item_type }}</span>
-                <span v-if="it.difficulty_tier" class="badge gray">难度 {{ it.difficulty_tier }}</span>
                 <span class="badge brand">去练习 →</span>
               </div>
             </div>
@@ -609,56 +837,100 @@ const typeLabel: Record<string, string> = {
               <div style="font-size: 12px; color: var(--faint);">
                 {{ q.knowledge_point || "未分类" }} · {{ q.question_type }} · 练过 {{ q.practiced_count }} 次
               </div>
+              <!-- 出处（question-source-trace）：回指切片聚合出的文档归属，点击看原文 -->
+              <div v-if="q.has_trace" style="margin-top: 4px; display: flex; flex-wrap: wrap; gap: 4px;">
+                <button
+                  v-for="(src, si) in q.sources"
+                  :key="si"
+                  class="badge brand"
+                  style="cursor: pointer;"
+                  :title="'查看切片原文'"
+                  @click="openTrace(q.sources)"
+                >{{ src.title }} · {{ (src.heading_path || '').split(' > ').pop() }}</button>
+              </div>
+              <div v-else style="font-size: 12px; color: var(--warn); margin-top: 4px;">
+                无切片回指——本题未锚定到资料切片
+              </div>
             </div>
           </div>
         </div>
       </template>
 
-      <!-- ============ 训练路径：按场次组织（第 N 次训练），每场聚合分数 ============ -->
+      <!-- ============ 训练路径：场次步进器 + 单场次视图（不纵向堆叠） ============ -->
       <template v-if="section === 'path'">
         <div v-if="planLoading" class="loading-center"><span class="spinner"></span></div>
         <div v-else-if="!sessions.length" class="card" style="color: var(--muted);">
           <template v-if="training?.status === 'confirmed'">
             <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
-              <span>目标已确认，但训练还没生成完——回到「新建训练」继续（资料来源 → 理解探测 → 激活），进度已自动保存。</span>
-              <button class="btn primary sm" @click="router.push('/wizard')">继续完成创建</button>
+              <span>目标已确认，但训练还没生成完——继续「资料来源 → 理解探测 → 激活」（向导会从资料来源步恢复）。</span>
+              <button class="btn primary sm" @click="resumeWizard">继续完成创建</button>
             </div>
           </template>
           <template v-else>还没有训练场次——完成向导后这里会展示每次训练的题目与分数。</template>
         </div>
         <template v-else>
-          <div
-            v-for="g in sessions"
-            :key="g.round"
-            class="card stage"
-            style="padding: 0; overflow: hidden; margin-bottom: 14px;"
-          >
-            <div class="stage-head" style="padding: 13px 20px 6px; align-items: center;" @click="toggleSession(g.round)">
-              <span class="badge gray">{{ isSessionMode ? `第 ${g.round} 次训练` : `第 ${g.round} 轮` }}</span>
-              <div style="flex: 1; min-width: 0;">
-                <div style="font-size: 12.5px; color: var(--muted);">计划 {{ g.due }} · {{ g.items.length }} 题 · 覆盖 {{ g.knowledgePoints }} 个知识点</div>
-              </div>
-              <span class="badge" :class="g.status === 'done' ? 'ok' : g.status === 'in_progress' ? 'info' : 'gray'">
-                {{ g.status === 'done' ? '已完成' : g.status === 'in_progress' ? '进行中' : '未开始' }}
-              </span>
+          <!-- 场次步进器：一行看全部场次，点选切换 -->
+          <div class="flex items-center gap-1 overflow-x-auto" style="margin-bottom: 14px;">
+            <button
+              v-for="g in sessions"
+              :key="g.round"
+              class="flex flex-shrink-0 items-center gap-2 rounded px-3 py-2 text-[13px] transition-colors duration-150"
+              :class="activeSession === g.round ? 'bg-surface-2 font-medium text-text' : 'text-muted hover:bg-surface-2'"
+              @click="selectSession(g.round)"
+            >
+              <span
+                class="inline-block h-2 w-2 flex-shrink-0 rounded-full"
+                :class="g.status === 'done' ? 'bg-ok' : g.status === 'in_progress' ? 'bg-info' : 'bg-faint'"
+              />
+              <span>{{ isSessionMode ? `第 ${g.round} 次` : `第 ${g.round} 轮` }}</span>
               <span
                 v-if="g.graded"
-                class="badge"
-                :class="(g.aggScore ?? 0) >= 80 ? 'ok' : (g.aggScore ?? 0) >= 60 ? 'info' : 'warn'"
-                title="本次训练中各题最近判分得分的平均值"
+                class="text-xs"
+                :class="(g.aggScore ?? 0) >= 80 ? 'text-ok' : (g.aggScore ?? 0) >= 60 ? 'text-info' : 'text-warn'"
+                title="本次训练各题最近判分得分的平均值"
               >{{ g.aggScore }} 分</span>
-              <ChevronDown v-if="openSessions.has(g.round)" class="ico-svg" style="color: var(--faint);" />
-              <ChevronRight v-else class="ico-svg" style="color: var(--faint);" />
+            </button>
+            <div class="ml-auto flex flex-shrink-0 items-center gap-2 pl-3">
+              <span class="whitespace-nowrap text-xs text-faint">
+                {{ pregenRunning ? `生成中 ${readyAll}/${trainItems.length}` : `题目就绪 ${readyAll}/${trainItems.length}` }}
+              </span>
+              <button class="btn sm primary" :disabled="pregenRunning" @click="pregenerate">
+                {{ pregenRunning ? '生成中…' : '生成本场题目' }}
+              </button>
             </div>
-            <div v-if="openSessions.has(g.round)" style="padding: 0 20px 14px;">
-              <div v-for="round in g.items" :key="round.plan_id">
+          </div>
+
+          <!-- 选中场次的内容 -->
+          <div v-if="activeGroup" class="card" style="padding: 0; overflow: hidden;">
+            <div class="stage-head" style="padding: 14px 20px 8px; align-items: center;">
+              <span class="badge gray">{{ isSessionMode ? `第 ${activeGroup.round} 次训练` : `第 ${activeGroup.round} 轮` }}</span>
+              <div style="flex: 1; min-width: 0;">
+                <div style="font-size: 12.5px; color: var(--muted);">
+                  计划 {{ activeGroup.due }} · {{ activeGroup.items.length }} 题 · 覆盖 {{ activeGroup.knowledgePoints }} 个知识点 · 题目就绪 {{ activeGroup.ready }}/{{ activeGroup.plannedTotal ?? activeGroup.items.length }}
+                </div>
+              </div>
+              <span class="badge" :class="activeGroup.status === 'done' ? 'ok' : activeGroup.status === 'in_progress' ? 'info' : 'gray'">
+                {{ activeGroup.status === 'done' ? '已完成' : activeGroup.status === 'in_progress' ? '进行中' : '未开始' }}
+              </span>
+              <span
+                v-if="activeGroup.graded"
+                class="badge"
+                :class="(activeGroup.aggScore ?? 0) >= 80 ? 'ok' : (activeGroup.aggScore ?? 0) >= 60 ? 'info' : 'warn'"
+                title="本次训练中各题最近判分得分的平均值"
+              >{{ activeGroup.aggScore }} 分</span>
+            </div>
+            <div style="padding: 0 20px 14px;">
+              <div v-for="round in activeGroup.items" :key="round.plan_id">
                 <div class="list-item" style="cursor: pointer;" @click="togglePlanCard(round.plan_id)">
                   <span :style="{ color: 'var(--' + ((itemStatus[round.status] || itemStatus.planned).cls === 'ok' ? 'ok' : (itemStatus[round.status] || itemStatus.planned).cls === 'info' ? 'info' : 'faint') + ')' }">
                     {{ (itemStatus[round.status] || itemStatus.planned).ico }}
                   </span>
                   <div style="flex: 1; min-width: 0;">
                     <div style="font-size: 14px;">{{ round.title }}</div>
-                    <div v-if="round.knowledge_point" style="font-size: 12px; color: var(--faint);">{{ round.knowledge_point }}</div>
+                    <!-- ui-list-polish：类型/难度并入副标题文本，着色徽章只留 verdict -->
+                    <div style="font-size: 12px; color: var(--faint);">
+                      {{ [round.knowledge_point, round.item_type ? (typeLabel[round.item_type] || round.item_type) : "", round.difficulty_tier ? `难度 ${round.difficulty_tier}` : ""].filter(Boolean).join(" · ") }}
+                    </div>
                   </div>
                   <span v-if="round.mastery != null" style="display: inline-flex; align-items: center; gap: 6px;" title="掌握度">
                     <span style="display: inline-block; width: 52px; height: 6px; border-radius: 3px; background: var(--line); overflow: hidden;">
@@ -666,9 +938,7 @@ const typeLabel: Record<string, string> = {
                     </span>
                     <span style="font-size: 12px; color: var(--faint);">{{ Math.round(round.mastery * 100) }}%</span>
                   </span>
-                  <span v-if="round.item_type" class="badge gray">{{ typeLabel[round.item_type] || round.item_type }}</span>
-                  <span v-if="round.difficulty_tier" class="badge gray">难度 {{ round.difficulty_tier }}</span>
-                  <span v-if="round.last_score != null" class="badge" :class="round.last_score >= 0.8 ? 'ok' : round.last_score >= 0.6 ? 'info' : 'warn'">{{ Math.round(round.last_score * 100) }} 分</span>
+                  <span v-if="round.last_score != null" style="font-size: 12.5px; color: var(--muted);">{{ Math.round(round.last_score * 100) }} 分</span>
                   <span v-if="round.verdict" class="badge" :class="round.verdict === 'pass' ? 'ok' : 'warn'">{{ round.verdict === 'pass' ? '通过' : '未通过' }}</span>
                 </div>
                 <TaskCard
@@ -781,13 +1051,60 @@ const typeLabel: Record<string, string> = {
           </div>
         </div>
 
+        <!-- 添加资料（detail-source-entry）：与向导同源端点，confirmed 训练可直接补传 -->
+        <div v-if="isOwner" class="card">
+          <div class="card-head" style="margin-bottom: 8px;">
+            <div class="card-title">添加资料</div>
+            <span class="badge gray">出题与探测只依据这些资料</span>
+          </div>
+          <div class="section-switch" style="margin-bottom: 12px;">
+            <button :class="{ active: addTab === 'file' }" @click="addTab = 'file'">上传文件</button>
+            <button :class="{ active: addTab === 'text' }" @click="addTab = 'text'">粘贴文本</button>
+            <button :class="{ active: addTab === 'url' }" @click="addTab = 'url'">网页 URL</button>
+          </div>
+          <template v-if="addTab === 'file'">
+            <div class="field">
+              <label>文件（PDF / Word / Excel / Markdown）——可一次多选</label>
+              <input type="file" class="input" multiple @change="onAddFilesChange" />
+              <div v-if="addProgress" style="font-size: 12.5px; color: var(--primary); margin-top: 6px;">
+                上传解析中 {{ addProgress.done + 1 }}/{{ addProgress.total }}：{{ addProgress.current }}
+              </div>
+              <div v-if="addFailed.length" style="font-size: 12.5px; color: var(--danger); margin-top: 6px;">
+                {{ addFailed.join("；") }}
+              </div>
+            </div>
+            <button class="btn primary sm" :disabled="adding || !addFiles.length" @click="uploadAdd">
+              {{ adding ? '解析中…' : `上传并解析（${addFiles.length} 个）` }}
+            </button>
+          </template>
+          <template v-else-if="addTab === 'text'">
+            <div class="field"><label>标题</label><input v-model="addTitle" class="input" placeholder="给这份资料起个名" /></div>
+            <div class="field"><label>内容</label><textarea v-model="addContent" class="textarea" style="min-height: 120px;" placeholder="粘贴学习资料、笔记、八股要点…"></textarea></div>
+            <button class="btn primary sm" :disabled="adding" @click="addTextSource">{{ adding ? '处理中…' : '添加资料' }}</button>
+          </template>
+          <template v-else>
+            <div class="field"><label>网址</label><input v-model="addUrl" class="input" placeholder="https://…" /></div>
+            <button class="btn primary sm" :disabled="adding" @click="addUrlSource">{{ adding ? '抓取中…' : '抓取并添加' }}</button>
+          </template>
+        </div>
+
+        <div
+          v-if="hasPendingSource && ingestAgg"
+          style="font-size: 12.5px; color: var(--primary); margin-bottom: 8px;"
+        >
+          AI 读取进度：已完成 {{ ingestAgg.ready + ingestAgg.failed }}/{{ ingestAgg.total }} 份（{{ ingestAgg.pending }} 份读取中<template v-if="ingestAgg.failed">、{{ ingestAgg.failed }} 份失败</template>）——完成后自动更新
+        </div>
+
         <div v-if="!sources.length" class="card empty"><BookOpen class="ico-svg ico-svg-lg" style="margin: 0 auto 8px;" />暂无资料来源</div>
         <div v-for="s in sources" :key="s.id" class="card">
           <div class="card-head" style="margin-bottom: 6px;">
             <div class="card-title" style="min-width: 0;">
               {{ s.type === 'url' ? '链接' : s.type === 'file' ? '文件' : '粘贴' }} · {{ s.title }}
             </div>
-            <span class="badge" :class="s.enabled ? 'ok' : 'gray'">{{ s.enabled ? '启用' : '停用' }}</span>
+            <span class="badge" :class="sourceStatusView(s).cls">{{ sourceStatusView(s).label }}</span>
+          </div>
+          <div v-if="sourceStatusView(s).hint" style="font-size: 12px; color: var(--warn); margin-top: -4px; margin-bottom: 6px;">
+            {{ sourceStatusView(s).hint }}
           </div>
           <div style="display: flex; gap: 12px; color: var(--muted); font-size: 12.5px; flex-wrap: wrap; align-items: center;">
             <span>类型 {{ s.type }}</span>
@@ -890,5 +1207,28 @@ const typeLabel: Record<string, string> = {
       </template>
       </div>
     </template>
+
+    <!-- 查看出处弹层（question-source-trace）：切片原文 -->
+    <div
+      v-if="traceDialog"
+      style="position: fixed; inset: 0; background: rgba(15,15,15,0.45); z-index: 60; display: flex; align-items: center; justify-content: center; padding: 24px;"
+      @click.self="traceDialog = null"
+    >
+      <div class="card" style="max-width: 720px; width: 100%; max-height: 80vh; overflow: auto;">
+        <div class="card-head" style="margin-bottom: 10px;">
+          <div class="card-title">出处 · {{ traceDialog.title }}</div>
+          <button class="btn ghost sm" @click="traceDialog = null">关闭</button>
+        </div>
+        <div v-if="traceLoading" class="loading-center"><span class="spinner"></span></div>
+        <template v-else>
+          <div v-for="c in traceDialog.chunks" :key="c.id" style="margin-bottom: 12px;">
+            <div style="font-size: 12px; color: var(--faint); margin-bottom: 4px;">
+              {{ c.source_title }} · {{ c.heading_path }}
+            </div>
+            <div class="whitespace-pre-wrap rounded-md bg-surface-2 p-3 text-[13.5px] leading-relaxed">{{ c.text }}</div>
+          </div>
+        </template>
+      </div>
+    </div>
   </div>
 </template>

@@ -158,6 +158,54 @@ def count_knowledge_points(
             active.close()
 
 
+def list_knowledge_points(
+    training_id: int, *, limit: int = MAX_KNOWLEDGE_POINTS, conn: sqlite3.Connection | None = None
+) -> dict[str, Any]:
+    """探测前知识点清单（change ingest-progress-gate）：与 build_knowledge_points 同口径，
+    只读补充来源资料归属与截断信息。MUST NOT 影响探测出题行为。"""
+    active = _connect(conn)
+    own = conn is None
+    try:
+        rows = active.execute(
+            """
+            SELECT c.heading_path, c.text, s.title AS source_title
+            FROM source_chunks c
+            JOIN sources s ON s.id = c.source_id
+            WHERE s.training_id = ? AND s.enabled = 1
+            ORDER BY c.id
+            """,
+            (training_id,),
+        ).fetchall()
+    finally:
+        if own:
+            active.close()
+
+    points: list[dict[str, Any]] = []
+    seen: dict[str, list] = {}
+    for row in rows:
+        heading = (row["heading_path"] or "").strip() or "（未分节）"
+        hit = seen.get(heading)
+        if hit is None:
+            hit = [
+                {
+                    "name": heading.split(" > ")[-1][:60],
+                    "heading_path": heading,
+                    "sources": [],
+                    "sample": (row["text"] or "").strip()[:120],
+                },
+                False,
+            ]
+            seen[heading] = hit
+        entry, appended = hit
+        title = str(row["source_title"] or "")
+        if title and title not in entry["sources"]:
+            entry["sources"].append(title)
+        if not appended and len(points) < limit:
+            points.append(entry)
+            seen[heading][1] = True
+    return {"total": len(seen), "cap": limit, "points": points}
+
+
 def _format_points(points: list[KnowledgePoint]) -> str:
     return "\n\n".join(
         f"[知识点 {index + 1}] {point.name}\n标题路径: {point.heading_path}\n来源片段: {point.sample_text}"
@@ -371,6 +419,7 @@ __all__ = [
     "generate_probe_items",
     "grade_probe",
     "judge_state",
+    "list_knowledge_points",
     "load_probe",
     "save_probe",
 ]

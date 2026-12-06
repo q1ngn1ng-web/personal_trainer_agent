@@ -156,5 +156,62 @@ class TestDashboardAndReview(unittest.TestCase):
         self.assertEqual([a["user_action"] for a in archives], ["skipped"])
 
 
+
+class TestDailyActivityGranularity(unittest.TestCase):
+    """热力悬停粒度（用户拍板 2026-11-29）：逐日 训练数/知识点数/题数。"""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self._old_db = os.environ.get("DB_PATH")
+        os.environ["DB_PATH"] = str(Path(self._tmp.name) / "heat.db")
+        init_db()
+        self.training = queries.create_training(topic="热力粒度训练", status="active")
+        conn = queries.get_connection()
+        try:
+            # 两条尝试（同训练不同 item），题库回指两个知识点
+            conn.execute(
+                "INSERT INTO practice_attempts (training_id, item_key, result, created_at) "
+                "VALUES (?, 'k1', 'pass', datetime('now'))",
+                (self.training.id,),
+            )
+            conn.execute(
+                "INSERT INTO practice_attempts (training_id, item_key, result, created_at) "
+                "VALUES (?, 'k2', 'fail', datetime('now'))",
+                (self.training.id,),
+            )
+            for key, kp in (("k1", "知识点甲"), ("k2", "知识点乙")):
+                conn.execute(
+                    "INSERT INTO question_bank (training_id, item_key, knowledge_point, banked_at) "
+                    "VALUES (?, ?, ?, datetime('now'))",
+                    (self.training.id, key, kp),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def tearDown(self) -> None:
+        if self._old_db is None:
+            os.environ.pop("DB_PATH", None)
+        else:
+            os.environ["DB_PATH"] = self._old_db
+        self._tmp.cleanup()
+
+    def test_daily_activity_carries_trainings_and_knowledge_points(self) -> None:
+        from src.services.progress_service import daily_activity
+
+        rows = daily_activity(7)
+        today = rows[-1]
+        self.assertEqual(today["count"], 2)
+        self.assertEqual(today["trainings"], 1, "同训练两条尝试 → 去重 1 个训练")
+        self.assertEqual(today["knowledge_points"], 2, "两个不同知识点")
+        self.assertEqual(rows[0]["count"], 0, "零天补 0")
+
+    def test_visibility_filter_empty_set_yields_all_zero(self) -> None:
+        from src.services.progress_service import daily_activity
+
+        rows = daily_activity(7, training_ids=set())
+        self.assertTrue(all(r["count"] == 0 for r in rows))
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

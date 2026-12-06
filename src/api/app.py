@@ -285,11 +285,21 @@ def today(
         if visible_ids is None or task.training_id in visible_ids
     ]
     for tid in sorted({task.training_id for task in summary["tasks"]}):
-        background_tasks.add_task(plan_service.pregenerate_questions, tid)
+        # 早早生成只补当前窗口（今天及逾期）——后续场次等滚动重组定型后再出
+        # （pregeneration-scope，2026-11-29 用户拍板）
+        background_tasks.add_task(plan_service.pregenerate_questions, tid, scope="due")
+    # 「进行中的训练」与仪表盘「活跃训练」同口径（2026-11-23 用户报两处不一致）：
+    # 此前用 groups.length（= 今天有任务的训练数，会话未到期时恒 0）
+    all_trainings = queries.list_trainings()
+    active_trainings = sum(
+        1 for t in all_trainings
+        if t.status == "active" and (visible_ids is None or int(t.id) in visible_ids)
+    )
     return {
         "viewer": _viewer_payload(viewer) if viewer else None,
         "count": len(tasks),
         "minutes": sum(task["planned_minutes"] for task in tasks),
+        "active_trainings": active_trainings,
         "groups": groups,
         "tasks": tasks,
         "done": done,
@@ -376,7 +386,7 @@ def dashboard(viewer: Viewer | None = Depends(current_viewer)) -> dict[str, Any]
     visible_ids = _visible_training_ids(viewer)
     # 指标+热力 MUST 按可见集计算（修：此前用全系统训练计数——q2ng 看到别人训练的数字）
     snap = compute_home_dashboard(visible_ids=visible_ids)
-    activity = daily_activity(91, training_ids=visible_ids)
+    activity = daily_activity(182, training_ids=visible_ids)  # 半年 26 周（热力格放大紧挨铺满卡片，用户拍板）
     trainings = []
     for p in snap.trainings:
         if visible_ids is not None and p.training_id not in visible_ids:
@@ -640,13 +650,60 @@ def set_source_visibility(
     return {"ok": True, "visibility": body.visibility}
 
 
+class PregenerateBody(BaseModel):
+    """预生成范围（pregeneration-scope）：默认 all 保持既有契约，调用方按需收紧。"""
+
+    scope: str = "all"
+    round: int | None = None
+
+
 @app.post("/api/trainings/{training_id}/questions/pregenerate")
 def pregenerate_training_questions(
-    training_id: int, viewer: Viewer | None = Depends(current_viewer)
+    background_tasks: BackgroundTasks,
+    training_id: int,
+    body: PregenerateBody | None = None,
+    viewer: Viewer | None = Depends(current_viewer),
 ) -> dict[str, Any]:
-    """手动触发：把该训练全部未生成轮次的题目提前生成（同步执行）。"""
+    """手动触发：把该训练未生成轮次的题目提前生成。
+
+    scope：all=全部未生成轮次（默认，既有契约）/ due=今天及逾期 /
+    round=指定场次（body.round）。逐题 LLM 生成耗时数分钟，改后台任务执行：
+    立即返回待生成数，前端轮询 plan-items 的题目就绪进度。幂等——只补
+    question 为空的轮次，重复触发不重复生成。
+    """
     _load_training_for(viewer, training_id)
-    return plan_service.pregenerate_questions(int(training_id))
+    scope = (body.scope if body else "all") or "all"
+    round_index = body.round if body else None
+    if scope == "round" and round_index is None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="scope=round 需要 round")
+    where_extra = ""
+    params: list[Any] = [int(training_id)]
+    if scope == "due":
+        where_extra = " AND due_date <= date('now','localtime') "
+    elif scope == "round":
+        where_extra = " AND round_index = ? "
+        params.append(int(round_index))
+    conn = queries.get_connection()
+    try:
+        pending = int(
+            conn.execute(
+                "SELECT COUNT(*) AS n FROM plan_items "
+                "WHERE training_id = ? AND kind = 'train' AND status = 'planned' "
+                "AND (question IS NULL OR question = '') "
+                f"{where_extra}",
+                params,
+            ).fetchone()["n"]
+        )
+    finally:
+        conn.close()
+    if pending:
+        background_tasks.add_task(
+            plan_service.pregenerate_questions,
+            int(training_id),
+            scope=scope,
+            round_index=round_index,
+        )
+    return {"started": bool(pending), "total": pending, "scope": scope}
 
 
 @app.delete("/api/trainings/{training_id}")
@@ -731,9 +788,70 @@ def _resolve_shared_uids(org_id: int, emails: list[str]) -> list[int]:
 def sources_overview_view(
     viewer: Viewer | None = Depends(current_viewer)
 ) -> dict[str, Any]:
-    """资料总览：按内容指纹聚合，回答「这份资料被几个训练计划引用」。"""
+    """资料总览：按内容指纹聚合，回答「这份资料被几个训练计划引用」。
+
+    每组附 relations（overview-and-coach-intro 用户拍板）：mine=我的训练资料 /
+    shared_with_me=别人分享给我的 / public=组织内公开的；同一文档出现在多个
+    训练时可同时属于多类。个人模式（无 viewer）全部归 mine。"""
     visible_ids = _visible_training_ids(viewer)
-    return {"sources": source_service.sources_overview(visible_ids)}
+    groups = source_service.sources_overview(visible_ids)
+    uid = int(viewer.user_id) if viewer is not None else None
+    for g in groups:
+        relations: set[str] = set()
+        for t in g["trainings"]:
+            if uid is None or t.get("owner_user_id") == uid:
+                relations.add("mine")
+            elif t.get("visibility") == "public":
+                relations.add("public")
+            else:
+                relations.add("shared_with_me")
+        g["relations"] = sorted(relations)
+    return {"sources": groups}
+
+
+@app.get("/api/sources/{source_id}/content")
+def source_content_view(
+    source_id: int, viewer: Viewer | None = Depends(current_viewer)
+) -> dict[str, Any]:
+    """资料总览「查看内容」（overview-and-coach-intro）：快照原文 + 元信息。
+
+    可见性走 can_view_source 三档口径（与详情资料签一致）；快照超长截断并标注。"""
+    source = source_service.get_source(int(source_id))
+    if source is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="资料不存在")
+    if viewer is not None:
+        conn = queries.get_connection()
+        try:
+            owner_row = conn.execute(
+                "SELECT owner_user_id FROM trainings WHERE id = ?", (source.training_id,)
+            ).fetchone()
+        finally:
+            conn.close()
+        shares_by_source = _shares_grouped("source_shares", "source_id")
+        row = {
+            **source.to_dict(),
+            "owner_user_id": owner_row["owner_user_id"] if owner_row else None,
+        }
+        if not can_view_source(viewer, row, shares_by_source.get(int(source_id))):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权查看该资料")
+    text = source.snapshot_text or ""
+    cap = 20000
+    conn = queries.get_connection()
+    try:
+        chunk_row = conn.execute(
+            "SELECT COUNT(*) AS n FROM source_chunks WHERE source_id = ?", (source.id,)
+        ).fetchone()
+    finally:
+        conn.close()
+    return {
+        "id": int(source.id),
+        "title": source.title,
+        "type": source.type,
+        "parse_status": source.parse_status,
+        "chunk_count": int(chunk_row["n"] or 0),
+        "snapshot_text": text[:cap],
+        "truncated": len(text) > cap,
+    }
 
 
 @app.get("/api/trainings/{training_id}/questions")
@@ -798,14 +916,78 @@ def training_plan_items(
     _load_training_for(viewer, training_id)
     tasks = plan_service.training_plan_items(int(training_id))
     last_scores, mastery = _plan_progress_metrics(int(training_id))
+    chunk_docs = _training_chunk_docs(int(training_id))
+    item_chunks = _training_item_chunk_ids(int(training_id))
     items: list[dict[str, Any]] = []
     for task in tasks:
         payload = _task_payload(task)
         payload["last_score"] = last_scores.get((task.round_index, task.item_key))
         payload["mastery"] = mastery.get(task.item_key)
         payload["difficulty_tier"] = getattr(task, "difficulty_tier", None)
+        # 题目来源文档（question-source-trace）：训练项回指切片 → 文档标题+标题路径
+        seen: set[tuple[str, str]] = set()
+        docs = []
+        for cid in item_chunks.get(str(task.item_key), []):
+            info = chunk_docs.get(int(cid))
+            if not info:
+                continue
+            key = (info["title"], info["heading_path"])
+            if key in seen:
+                continue
+            seen.add(key)
+            docs.append(info)
+        payload["source_docs"] = docs
         items.append(payload)
     return {"count": len(items), "items": items}
+
+
+def _training_chunk_docs(training_id: int) -> dict[int, dict[str, Any]]:
+    """训练下 chunk_id → 来源文档标题+标题路径（question-source-trace 聚合映射）。"""
+    conn = queries.get_connection()
+    try:
+        rows = conn.execute(
+            "SELECT c.id, c.heading_path, s.title FROM source_chunks c "
+            "JOIN sources s ON s.id = c.source_id WHERE s.training_id = ?",
+            (int(training_id),),
+        ).fetchall()
+    finally:
+        conn.close()
+    return {
+        int(r["id"]): {"title": str(r["title"] or ""), "heading_path": str(r["heading_path"] or "")}
+        for r in rows
+    }
+
+
+def _training_item_chunk_ids(training_id: int) -> dict[str, list[int]]:
+    """训练下 item_key → 回指切片 id 列表（training_items 经 stage/path 链归属训练）。"""
+    conn = queries.get_connection()
+    try:
+        rows = conn.execute(
+            "SELECT ti.item_key, ti.source_chunk_ids FROM training_items ti "
+            "JOIN path_stages ps ON ps.id = ti.stage_id "
+            "JOIN training_paths tp ON tp.id = ps.path_id "
+            "WHERE tp.training_id = ?",
+            (int(training_id),),
+        ).fetchall()
+    finally:
+        conn.close()
+    return {str(r["item_key"]): plan_service._parse_chunk_ids(r["source_chunk_ids"]) for r in rows}
+
+
+@app.get("/api/chunks")
+def chunks_view(ids: str, viewer: Viewer | None = Depends(current_viewer)) -> dict[str, Any]:
+    """按切片 id 取原文与所属文档（question-source-trace「查看出处」）。
+
+    可见性：任一切片属于不可见训练 → 403（不泄露原文）；不存在的 id 静默忽略。"""
+    current = _require_user(viewer)
+    id_list = [int(x) for x in (ids or "").split(",") if x.strip().isdigit()][:50]
+    if not id_list:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="缺少有效切片 id")
+    rows = source_service.get_chunks_by_ids(id_list)
+    visible = _visible_training_ids(viewer)
+    if visible is not None and any(int(r["training_id"]) not in visible for r in rows):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="包含不可见的切片")
+    return {"chunks": rows}
 
 
 @app.get("/api/trainings/{training_id}/sources")
@@ -1958,6 +2140,7 @@ def _dedup_training_title(owner_user_id: int, base_title: str) -> str:
 @app.get("/api/wizard/{training_id}/clarify")
 def wizard_clarify_state(training_id: int, viewer: Viewer | None = Depends(current_viewer)) -> dict[str, Any]:
     _require_user(viewer)
+    _load_training_for(viewer, training_id)  # 可见性校验（detail-source-entry 安全前置）
     from src.services import goal_clarification_service
 
     session = goal_clarification_service.load_session(int(training_id))
@@ -1971,6 +2154,7 @@ def wizard_clarify_answer(
     training_id: int, body: WizardAnswerBody, viewer: Viewer | None = Depends(current_viewer)
 ) -> dict[str, Any]:
     _require_user(viewer)
+    _load_training_for(viewer, training_id)  # 可见性校验（detail-source-entry 安全前置）
     from src.services import goal_clarification_service
 
     try:
@@ -1986,6 +2170,7 @@ def wizard_set_pace(
 ) -> dict[str, Any]:
     """训练节奏（change user-defined-training-plan）：UI 控件收集，user_input 来源落快照。"""
     _require_user(viewer)
+    _load_training_for(viewer, training_id)  # 可见性校验（detail-source-entry 安全前置）
     from src.services import goal_clarification_service
 
     try:
@@ -2013,6 +2198,7 @@ def update_draft_fields_view(
 ) -> dict[str, Any]:
     """编辑澄清草案字段：user_input 来源落快照，重算 missing_fields/can_confirm。"""
     _require_user(viewer)
+    _load_training_for(viewer, training_id)  # 可见性校验（detail-source-entry 安全前置）
     from src.services import goal_clarification_service
 
     values = body.model_dump(exclude_none=True)
@@ -2028,6 +2214,7 @@ def update_draft_fields_view(
 @app.post("/api/wizard/{training_id}/confirm")
 def wizard_clarify_confirm(training_id: int, viewer: Viewer | None = Depends(current_viewer)) -> dict[str, Any]:
     _require_user(viewer)
+    _load_training_for(viewer, training_id)  # 可见性校验（detail-source-entry 安全前置）
     from src.services import goal_clarification_service
 
     try:
@@ -2042,6 +2229,7 @@ def wizard_add_source(
     training_id: int, body: SourceAddBody, viewer: Viewer | None = Depends(current_viewer)
 ) -> dict[str, Any]:
     _require_user(viewer)
+    _load_training_for(viewer, training_id)  # 可见性校验（detail-source-entry 安全前置）
     from src.services import source_service
 
     try:
@@ -2062,19 +2250,48 @@ def wizard_add_source(
 
 @app.post("/api/wizard/{training_id}/sources/file")
 async def wizard_upload_source(
-    training_id: int, request: Request, viewer: Viewer | None = Depends(current_viewer)
+    training_id: int,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    viewer: Viewer | None = Depends(current_viewer),
 ) -> dict[str, Any]:
+    """上传文件登记为资料来源。
+
+    MinerU 启用且后缀为 pdf/docx 时（change mineru-ingest，用户拍板：默认关、
+    只接管 PDF/docx）：创建 pending 来源 + 后台云端解析（失败自动回落本地并标注）；
+    其余格式走既有同步解析。"""
     _require_user(viewer)
-    from src.services import source_service
+    _load_training_for(viewer, training_id)  # 可见性校验（detail-source-entry 安全前置）
+    from src.services import mineru_client, source_service
 
     form = await request.form()
     upload = form.get("file")
     if upload is None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="缺少文件")
+    filename = str(upload.filename or "upload")
     data = await upload.read()
+    # per-user-model-config：按上传者的 MinerU 配置判定启用与凭据
+    use_mineru = (
+        mineru_client.is_enabled(viewer.user_id) and filename.lower().endswith((".pdf", ".docx"))
+    )
+    if use_mineru:
+        source = source_service.create_pending_source(int(training_id), filename=filename)
+        background_tasks.add_task(
+            source_service.ingest_via_mineru,
+            int(source.id),
+            filename,
+            data,
+            user_id=int(viewer.user_id),
+        )
+        return {
+            "id": source.id,
+            "title": source.title,
+            "type": source.type,
+            "parse_status": "pending",
+        }
     try:
         source = source_service.create_source_from_file(
-            int(training_id), filename=str(upload.filename or "upload"), data=data
+            int(training_id), filename=filename, data=data
         )
         source = source_service.parse_source(source.id)
     except Exception as exc:
@@ -2082,14 +2299,92 @@ async def wizard_upload_source(
     return {"id": source.id, "title": source.title, "type": source.type, "parse_status": source.parse_status}
 
 
+@app.get("/api/wizard/{training_id}/ingest-progress")
+def wizard_ingest_progress(training_id: int, viewer: Viewer | None = Depends(current_viewer)) -> dict[str, Any]:
+    """资料读取进度（change ingest-progress-gate）：逐份状态 + 服务端统一聚合口径。
+
+    聚合只在启用资料上算：pending=读取中，failed/unsupported=读取失败（不阻塞探测），
+    ready=启用且 ok 且有切片。all_settled / can_probe 是前端轮询停止与探测门禁的唯一依据。"""
+    _load_training_for(viewer, training_id)
+    from src.services import source_service
+
+    rows = source_service.list_sources(int(training_id))
+    conn = queries.get_connection()
+    try:
+        chunk_counts: dict[int, int] = {
+            int(r["source_id"]): int(r["n"])
+            for r in conn.execute(
+                "SELECT source_id, COUNT(*) AS n FROM source_chunks "
+                "WHERE source_id IN (%s) GROUP BY source_id"
+                % (", ".join(str(int(row.id)) for row in rows) or "0")
+            ).fetchall()
+        }
+    finally:
+        conn.close()
+    sources = [
+        {
+            "id": row.id,
+            "title": row.title,
+            "type": row.type,
+            "enabled": bool(row.enabled),
+            "parse_status": row.parse_status,
+            "chunk_count": chunk_counts.get(int(row.id), 0),
+            "parse_error": row.parse_error,
+        }
+        for row in rows
+    ]
+    enabled = [row for row in rows if row.enabled]
+    pending = [row for row in enabled if row.parse_status == "pending"]
+    failed = [row for row in enabled if row.parse_status in ("failed", "unsupported")]
+    ready = [
+        row for row in enabled
+        if row.parse_status == "ok" and chunk_counts.get(int(row.id), 0) > 0
+    ]
+    all_settled = not pending
+    return {
+        "training_id": int(training_id),
+        "sources": sources,
+        "aggregate": {
+            "total": len(enabled),
+            "ready": len(ready),
+            "pending": len(pending),
+            "failed": len(failed),
+            "all_settled": all_settled,
+            "can_probe": all_settled and bool(ready),
+        },
+    }
+
+
+@app.get("/api/wizard/{training_id}/knowledge-points")
+def wizard_knowledge_points(training_id: int, viewer: Viewer | None = Depends(current_viewer)) -> dict[str, Any]:
+    """探测前知识点清单（change ingest-progress-gate）：与探测出题同口径的只读视图。"""
+    _load_training_for(viewer, training_id)
+    from src.services import edge_service
+
+    return edge_service.list_knowledge_points(int(training_id))
+
+
 @app.post("/api/wizard/{training_id}/probe")
 def wizard_generate_probe(training_id: int, viewer: Viewer | None = Depends(current_viewer)) -> dict[str, Any]:
     _require_user(viewer)
-    from src.services import edge_service
+    _load_training_for(viewer, training_id)  # 可见性校验（detail-source-entry 安全前置）
+    from src.services import edge_service, source_service
 
     training = queries.get_training(int(training_id))
     if training is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="训练不存在")
+    # 服务端硬门禁（change ingest-progress-gate）：存在读取中的启用资料 → 409 带清单。
+    # 前端门禁只管体验，这里是绕不过的不变量（wiring-gap 教训）。
+    unsettled = [
+        row.title
+        for row in source_service.list_sources(int(training_id))
+        if row.enabled and row.parse_status == "pending"
+    ]
+    if unsettled:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="资料仍在读取中，完成后才能探测出题：" + "、".join(unsettled),
+        )
     goal = _training_goal(training)
     try:
         probe = edge_service.generate_probe_items(
@@ -2135,6 +2430,7 @@ def wizard_grade_probe(
     training_id: int, body: ProbeGradeBody, viewer: Viewer | None = Depends(current_viewer)
 ) -> dict[str, Any]:
     _require_user(viewer)
+    _load_training_for(viewer, training_id)  # 可见性校验（detail-source-entry 安全前置）
     from src.services import edge_service
 
     training = queries.get_training(int(training_id))
@@ -2178,6 +2474,7 @@ def wizard_grade_probe(
 @app.post("/api/wizard/{training_id}/activate")
 def wizard_activate(training_id: int, viewer: Viewer | None = Depends(current_viewer)) -> dict[str, Any]:
     _require_user(viewer)
+    _load_training_for(viewer, training_id)  # 可见性校验（detail-source-entry 安全前置）
     from src.core.goal import assert_transition
 
     training = queries.get_training(int(training_id))
@@ -2198,6 +2495,7 @@ def wizard_generate_path(
     viewer: Viewer | None = Depends(current_viewer),
 ) -> dict[str, Any]:
     _require_user(viewer)
+    _load_training_for(viewer, training_id)  # 可见性校验（detail-source-entry 安全前置）
     from src.services import path_service, plan_service
 
     training = queries.get_training(int(training_id))
@@ -2398,6 +2696,149 @@ def put_preferences_view(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     return {"ok": True, "preferences": preferences}
+
+
+# ---------------------------------------------------------------- 运行时环境配置（runtime-model-config）
+
+
+def _org_has_active_admin(org_id: int) -> bool:
+    """该组织是否存在 active 的 admin/org_admin（引导期规则用）。"""
+    conn = queries.get_connection()
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM memberships WHERE org_id = ? AND status = 'active' "
+            "AND role IN ('admin', 'org_admin') LIMIT 1",
+            (int(org_id),),
+        ).fetchone()
+    finally:
+        conn.close()
+    return row is not None
+
+
+def _require_config_manager(viewer: Viewer | None) -> Viewer:
+    """环境配置是实例级全局数据：个人模式（无组织）用户或组织管理员可读写。
+
+    引导期规则（runtime-model-config design D3）：组织内尚无任何 active 管理员时
+    member 也放行——否则配置入口永远无人可达（死局）；一旦出现管理员即收回。"""
+    current = _require_admin_viewer(viewer)
+    role = str(getattr(current.role, "value", current.role) or "")
+    if current.org_id is None:
+        return current
+    if role in ("admin", "org_admin"):
+        return current
+    if not _org_has_active_admin(int(current.org_id)):
+        return current
+    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="环境配置仅管理员可改")
+
+
+class RuntimeConfigBody(BaseModel):
+    """字段名到配置键的映射在端点层做，服务层只见白名单键。"""
+
+    llm: dict[str, Any] | None = None
+    mineru: dict[str, Any] | None = None
+
+
+_RUNTIME_LLM_FIELDS = {
+    "api_key": "llm.api_key",
+    "base_url": "llm.base_url",
+    "model": "llm.model",
+}
+_RUNTIME_MINERU_FIELDS = {
+    "api_token": "mineru.api_token",
+    "base_url": "mineru.base_url",
+    "model_version": "mineru.model_version",
+    "enabled": "mineru.enabled",
+}
+
+
+@app.get("/api/runtime-config")
+def get_runtime_config(viewer: Viewer | None = Depends(current_viewer)) -> dict[str, Any]:
+    """当前生效配置 + 来源（db/env）；key/token 打码，明文不回传。"""
+    _require_config_manager(viewer)
+    from src.services import runtime_config_service
+
+    return runtime_config_service.view_settings()
+
+
+@app.put("/api/runtime-config")
+def put_runtime_config(
+    body: RuntimeConfigBody, viewer: Viewer | None = Depends(current_viewer)
+) -> dict[str, Any]:
+    """写入/清除覆盖（空串=清除回落 env）；热生效，无需重启。"""
+    _require_config_manager(viewer)
+    from src.services import runtime_config_service
+
+    values: dict[str, str] = {}
+    for payload, mapping in (
+        (body.llm or {}, _RUNTIME_LLM_FIELDS),
+        (body.mineru or {}, _RUNTIME_MINERU_FIELDS),
+    ):
+        for field, value in dict(payload).items():
+            key = mapping.get(str(field))
+            if key is None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST, detail=f"未知配置字段：{field}"
+                )
+            values[key] = str(value if value is not None else "")
+    try:
+        runtime_config_service.set_settings(values)
+    except runtime_config_service.ConfigError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return runtime_config_service.view_settings()
+
+
+@app.post("/api/runtime-config/mineru/test")
+def test_mineru_connection(viewer: Viewer | None = Depends(current_viewer)) -> dict[str, Any]:
+    """MinerU 连接测试（实例默认层）：真实提交 1 页探针 PDF 走完整链路（60s 上限）。"""
+    _require_config_manager(viewer)
+    from src.services import mineru_client
+
+    return mineru_client.probe_connection()
+
+
+@app.get("/api/my/runtime-config")
+def get_my_runtime_config(viewer: Viewer | None = Depends(current_viewer)) -> dict[str, Any]:
+    """我的模型接入（per-user-model-config）：三层解析后的生效值 + 来源；key 打码。"""
+    _require_user(viewer)
+    from src.services import runtime_config_service
+
+    return runtime_config_service.view_settings(int(viewer.user_id))
+
+
+@app.put("/api/my/runtime-config")
+def put_my_runtime_config(
+    body: RuntimeConfigBody, viewer: Viewer | None = Depends(current_viewer)
+) -> dict[str, Any]:
+    """写入/清除我的覆盖（空串=清除回落实例默认/env）；热生效，无需重启。"""
+    current = _require_user(viewer)
+    from src.services import runtime_config_service
+
+    values: dict[str, str] = {}
+    for payload, mapping in (
+        (body.llm or {}, _RUNTIME_LLM_FIELDS),
+        (body.mineru or {}, _RUNTIME_MINERU_FIELDS),
+    ):
+        for field, value in dict(payload).items():
+            key = mapping.get(str(field))
+            if key is None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST, detail=f"未知配置字段：{field}"
+                )
+            values[key] = str(value if value is not None else "")
+    try:
+        runtime_config_service.set_user_settings(int(current.user_id), values)
+    except runtime_config_service.ConfigError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return runtime_config_service.view_settings(int(current.user_id))
+
+
+@app.post("/api/my/runtime-config/mineru/test")
+def test_my_mineru_connection(viewer: Viewer | None = Depends(current_viewer)) -> dict[str, Any]:
+    """我的 MinerU 连接测试：按本人配置真实提交 1 页探针 PDF（60s 上限）。"""
+    current = _require_user(viewer)
+    from src.services import mineru_client
+
+    return mineru_client.probe_connection(user_id=int(current.user_id))
 
 
 # 【必须放在文件最后】FastAPI 按注册顺序匹配路由：SPA 回退用的是 `/{full_path:path}` 通配，

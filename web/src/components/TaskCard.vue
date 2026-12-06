@@ -229,25 +229,39 @@ async function skip() {
 </script>
 
 <template>
-  <div ref="cardEl" class="rounded-lg border border-line bg-surface p-4">
+  <div
+    ref="cardEl"
+    :class="compact
+      ? 'rounded-none border-0 bg-transparent px-1 py-3'
+      : 'rounded-lg border border-line bg-surface p-4'"
+  >
     <div class="flex cursor-pointer items-center justify-between gap-3" @click="expand">
       <span class="min-w-0 flex-1 text-[14px] font-medium">{{ task.title }}</span>
       <span class="flex flex-shrink-0 items-center gap-1.5">
         <span v-if="isFuture && !compact" class="rounded-full border border-line bg-surface-2 px-2 py-0.5 text-xs leading-none text-muted">未到期 · 可提前练</span>
         <!-- 逾期红墙降噪：compact（今日待办组）不逐行挂红标，由组级聚合条承担 -->
         <span v-if="task.is_overdue && !compact" class="rounded-full border border-danger/30 bg-danger-weak px-2 py-0.5 text-xs leading-none text-danger">逾期</span>
-        <span class="rounded-full border border-line bg-surface-2 px-2 py-0.5 text-xs leading-none text-muted">{{ sessionMode ? `第${task.round_index}次会话` : `第${task.round_index}轮` }}</span>
+        <!-- ui-list-polish：紧凑行轮次/时长改纯文本（每行着色徽章至多 1 个） -->
+        <span v-if="compact" class="whitespace-nowrap text-xs text-faint">{{ sessionMode ? `第${task.round_index}次 · ` : `第${task.round_index}轮 · ` }}{{ task.planned_minutes }}′</span>
+        <span v-else class="rounded-full border border-line bg-surface-2 px-2 py-0.5 text-xs leading-none text-muted">{{ sessionMode ? `第${task.round_index}次会话` : `第${task.round_index}轮` }}</span>
         <span v-if="task.item_type && !compact" class="rounded-full border border-line bg-surface-2 px-2 py-0.5 text-xs leading-none text-muted">{{ typeLabel[task.item_type] || task.item_type }}</span>
         <span
           v-if="task.verdict || !compact"
           class="rounded-full border px-2 py-0.5 text-xs leading-none"
           :class="verdictBadge.cls === 'ok' ? 'border-ok/30 bg-ok-weak text-ok' : verdictBadge.cls === 'fail' ? 'border-warn/30 bg-warn-weak text-warn' : 'border-line bg-surface-2 text-muted'"
         >{{ verdictBadge.text }}</span>
-        <span class="text-xs text-faint">{{ task.planned_minutes }}′</span>
+        <span v-if="!compact" class="text-xs text-faint">{{ task.planned_minutes }}′</span>
       </span>
     </div>
 
     <div v-if="expanded" class="mt-3 border-t border-line pt-3">
+      <!-- 题目来源（question-source-trace）：展开即见出处；无回指诚实提示 -->
+      <div class="mb-2 text-[12px] text-faint">
+        <template v-if="task.source_docs?.length">
+          出处：<span v-for="(d, i) in task.source_docs" :key="i" class="mr-2">「{{ d.title }}」{{ d.heading_path }}</span>
+        </template>
+        <template v-else>无切片回指——本题未锚定到资料切片（知识点名与标题未匹配）</template>
+      </div>
       <div v-if="loadingQ" class="flex items-center justify-center py-4">
         <span class="inline-block h-5 w-5 animate-spin rounded-full border-2 border-line border-t-primary" />
       </div>
@@ -272,8 +286,8 @@ async function skip() {
           </button>
           <div v-if="showPoints" class="mt-2 flex flex-col gap-1.5">
             <div v-for="(p, i) in draftPoints" :key="i" class="flex flex-wrap items-center gap-1.5">
-              <input v-model="p.text" class="h-8 min-w-0 flex-1 rounded-md border border-line bg-surface px-2.5 text-[13.5px] focus:outline-none focus:ring-2 focus:ring-primary/40" :placeholder="'要点 ' + (i + 1)" />
-              <input v-model.number="p.weight" class="h-8 w-16 rounded-md border border-line bg-surface px-2 text-[13px] focus:outline-none focus:ring-2 focus:ring-primary/40" type="number" min="0.5" max="5" step="0.5" title="权重 0.5-5" />
+              <input v-model="p.text" class="h-8 min-w-0 flex-1 rounded-md border border-line bg-surface px-2.5 text-[13.5px] focus:outline-none focus:border-primary" :placeholder="'要点 ' + (i + 1)" />
+              <input v-model.number="p.weight" class="h-8 w-16 rounded-md border border-line bg-surface px-2 text-[13px] focus:outline-none focus:border-primary" type="number" min="0.5" max="5" step="0.5" title="权重 0.5-5" />
               <label class="flex items-center gap-1 whitespace-nowrap text-xs text-muted">
                 <input v-model="p.is_required" type="checkbox" />必答
               </label>
@@ -281,7 +295,7 @@ async function skip() {
             </div>
             <div class="flex items-center gap-2">
               <button class="rounded-md border border-line px-3 py-1.5 text-[13px] text-muted hover:bg-surface-2" @click="draftPoints.push({ text: '', weight: 1, is_required: false })">加一条</button>
-              <button class="rounded-md bg-primary px-3 py-1.5 text-[13px] font-medium text-white hover:brightness-110 disabled:opacity-50" :disabled="savingPoints" @click="savePoints">
+              <button class="rounded bg-ink px-3 py-1.5 text-[13px] font-medium text-white transition-colors duration-150 hover:bg-ink-strong disabled:opacity-50" :disabled="savingPoints" @click="savePoints">
                 {{ savingPoints ? '保存中…' : '保存要点' }}
               </button>
             </div>
@@ -308,21 +322,21 @@ async function skip() {
               <input
                 v-if="i < fillSegments.length - 1"
                 v-model="fillBlankValues[i]"
-                class="inline-block w-36 rounded-md border border-line bg-surface px-2 py-1.5 text-center text-[14px] focus:outline-none focus:ring-2 focus:ring-primary/40"
+                class="inline-block w-36 rounded-md border border-line bg-surface px-2 py-1.5 text-center text-[14px] focus:outline-none focus:border-primary"
                 :placeholder="'第 ' + (i + 1) + ' 空'"
               />
             </template>
           </div>
-          <textarea v-else v-model="answer" class="mt-1 min-h-[76px] w-full rounded-md border border-line bg-surface p-3 text-[14px] leading-relaxed focus:outline-none focus:ring-2 focus:ring-primary/40" placeholder="凭理解作答，判分口径与测验一致（按要点覆盖判分）" />
+          <textarea v-else v-model="answer" class="mt-1 min-h-[76px] w-full rounded-md border border-line bg-surface p-3 text-[14px] leading-relaxed focus:outline-none focus:border-primary" placeholder="凭理解作答，判分口径与测验一致（按要点覆盖判分）" />
           <div class="mt-2.5 flex flex-wrap gap-2">
-            <button class="rounded-md bg-primary px-4 py-2 text-sm font-medium text-white transition-all hover:brightness-110 active:scale-[0.98] disabled:opacity-50" :disabled="submitting" @click="submit">
+            <button class="rounded bg-ink px-4 py-2 text-sm font-medium text-white transition-colors duration-150 hover:bg-ink-strong disabled:opacity-50" :disabled="submitting" @click="submit">
               {{ submitting ? '判分中…' : isChoice ? '提交选择' : isFill ? '提交填空' : '提交作答' }}
             </button>
             <button v-if="!isChoice" class="rounded-md border border-line px-4 py-2 text-sm text-text hover:bg-surface-2" @click="practiceOnly">只练不判</button>
             <button class="px-2 text-[13px] text-primary hover:underline" @click="skipOpen = !skipOpen">跳过</button>
           </div>
           <div v-if="skipOpen" class="mt-2 flex flex-wrap items-center gap-2">
-            <input v-model="skipReason" class="h-8 min-w-0 flex-1 rounded-md border border-line bg-surface px-2.5 text-[13.5px] focus:outline-none focus:ring-2 focus:ring-primary/40" placeholder="跳过原因（必填，例如：今天没时间）" />
+            <input v-model="skipReason" class="h-8 min-w-0 flex-1 rounded-md border border-line bg-surface px-2.5 text-[13.5px] focus:outline-none focus:border-primary" placeholder="跳过原因（必填，例如：今天没时间）" />
             <button class="rounded-md border border-line px-3 py-1.5 text-[13px] text-text hover:bg-surface-2" @click="skip">确认跳过</button>
             <button class="px-2 text-[13px] text-primary hover:underline" @click="skipOpen = false">取消</button>
           </div>

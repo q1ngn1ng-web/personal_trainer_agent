@@ -47,12 +47,39 @@ def temperature_for(prompt_name: str) -> float:
 LIGHT_PURPOSES: frozenset[str] = frozenset({"topic_validation", "keyword_generation"})
 
 
-def model_for(prompt_name: str) -> str:
+def resolved_llm() -> dict[str, str]:
+    """实例层 LLM 配置（runtime-model-config）：instance 覆盖 > env 兜底，调用时现读。
+
+    懒加载避免 services 包初始化环。全层无覆盖时与模块常量（env 快照）逐字段一致——
+    「空配置行为不变」由测试钉住。
+    """
+    from src.services import runtime_config_service
+
+    return runtime_config_service.llm_settings()
+
+
+def resolved_for(training_id: int | None) -> dict[str, str]:
+    """训练内调用的解析入口（ADR-0027）：按训练属主的三层配置 user>instance>env。
+
+    无 training_id 时回落实例层口径。"""
+    from src.services import runtime_config_service
+
+    if training_id is None:
+        return runtime_config_service.llm_settings()
+    return runtime_config_service.llm_settings_for_training(training_id)
+
+
+def default_model(training_id: int | None = None) -> str:
+    """主力模型：按训练属主的三层解析（热生效）；判分缓存键共用此口径。"""
+    return resolved_for(training_id)["model"]
+
+
+def model_for(prompt_name: str, settings: dict[str, str] | None = None) -> str:
     """按用途返回目标模型；轻语义用途配置了轻模型时路由过去，其余恒为主力模型。"""
     light = os.environ.get("LLM_LIGHT_MODEL", "").strip()
     if light and str(prompt_name) in LIGHT_PURPOSES:
         return light
-    return DEEPSEEK_MODEL
+    return (settings or resolved_llm())["model"]
 
 
 class LLMError(Exception):
@@ -84,16 +111,18 @@ def _call_api(
     messages: list[dict[str, str]],
     temperature: float | None = None,
     model: str | None = None,
+    settings: dict[str, str] | None = None,
 ) -> tuple[str, int, int]:
-    if not DEEPSEEK_API_KEY:
+    settings = settings or resolved_llm()
+    if not settings["api_key"]:
         raise LLMError("DEEPSEEK_API_KEY is not set")
-    url = f"{DEEPSEEK_BASE_URL}/chat/completions"
+    url = f"{settings['base_url']}/chat/completions"
     headers = {
-        "Authorization": f"Bearer {DEEPSEEK_API_KEY}",
+        "Authorization": f"Bearer {settings['api_key']}",
         "Content-Type": "application/json",
     }
     body = {
-        "model": DEEPSEEK_MODEL if model is None else model,
+        "model": settings["model"] if model is None else model,
         "messages": messages,
         "temperature": DEFAULT_TEMPERATURE if temperature is None else temperature,
         "max_tokens": DEFAULT_MAX_TOKENS,
@@ -137,7 +166,9 @@ def _semantic_check(prompt_name: str, output_json: dict[str, Any], variables: di
             )
 
 
-def _run_once(prompt_name: str, variables: dict[str, Any]) -> dict[str, Any]:
+def _run_once(
+    prompt_name: str, variables: dict[str, Any], settings: dict[str, str] | None = None
+) -> dict[str, Any]:
     template, version = PROMPT_REGISTRY[prompt_name]
     schema = SCHEMA_REGISTRY.get(prompt_name)
     if schema is not None and "schema" not in variables:
@@ -156,9 +187,9 @@ def _run_once(prompt_name: str, variables: dict[str, Any]) -> dict[str, Any]:
     ]
 
     start = time.monotonic()
-    model = model_for(prompt_name)
+    model = model_for(prompt_name, settings)
     output_text, tokens_in, tokens_out = _call_api(
-        messages, temperature=temperature_for(prompt_name), model=model
+        messages, temperature=temperature_for(prompt_name), model=model, settings=settings
     )
     latency_ms = int((time.monotonic() - start) * 1000)
 
@@ -231,7 +262,7 @@ def _record_audit(
                 call_purpose=purpose,
                 prompt_name=prompt_name,
                 prompt_version=prompt_version,
-                model=DEEPSEEK_MODEL,
+                model=default_model(training_id),
                 input_text=input_text[:4000],
                 latency_ms=0,
                 tokens_in=0,
@@ -274,11 +305,15 @@ def complete(
     )
     _, fallback_version = PROMPT_REGISTRY[prompt_name]
 
+    # ADR-0027：训练内调用按属主的三层配置解析（user > instance > env），
+    # 一次解析贯通模型路由/HTTP 调用/审计记录。
+    settings = resolved_for(training_id)
+
     attempt_count = {"n": 0}
 
     def call_with_count(name: str, vars_: dict[str, Any]) -> dict[str, Any]:
         attempt_count["n"] += 1
-        return _run_once(name, vars_)
+        return _run_once(name, vars_, settings)
 
     try:
         result = retry_with_feedback(
@@ -312,7 +347,7 @@ def complete(
                 "tokens_in": 0,
                 "tokens_out": 0,
                 "retry_count": attempt_count["n"],
-                "model": DEEPSEEK_MODEL,
+                "model": settings["model"],
                 "prompt_name": prompt_name,
                 "prompt_version": fallback_version,
             }

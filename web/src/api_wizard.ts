@@ -70,6 +70,43 @@ export type PathGenResult = {
   items: number;
 };
 
+// 读取进度与知识点清单（change ingest-progress-gate）
+export type IngestProgressSource = {
+  id: number;
+  title: string;
+  type: string;
+  enabled: boolean;
+  parse_status: string;
+  chunk_count: number;
+  parse_error: string | null;
+};
+
+export type IngestProgress = {
+  training_id: number;
+  sources: IngestProgressSource[];
+  aggregate: {
+    total: number;
+    ready: number;
+    pending: number;
+    failed: number;
+    all_settled: boolean;
+    can_probe: boolean;
+  };
+};
+
+export type KnowledgePointRow = {
+  name: string;
+  heading_path: string;
+  sources: string[];
+  sample: string;
+};
+
+export type KnowledgePoints = {
+  total: number;
+  cap: number;
+  points: KnowledgePointRow[];
+};
+
 export const wizardApi = {
   register: (email: string, password: string, displayName: string) =>
     request<{ viewer: Viewer; expires_at: string }>("/api/auth/register", {
@@ -130,6 +167,10 @@ export const wizardApi = {
   },
   generateProbe: (trainingId: number) =>
     request<ProbePaper>("/api/wizard/" + trainingId + "/probe", { method: "POST" }),
+  ingestProgress: (trainingId: number) =>
+    request<IngestProgress>("/api/wizard/" + trainingId + "/ingest-progress"),
+  knowledgePoints: (trainingId: number) =>
+    request<KnowledgePoints>("/api/wizard/" + trainingId + "/knowledge-points"),
   gradeProbe: (trainingId: number, items: ProbeItem[] & { answer?: string }[]) =>
     request<ProbeGrade>("/api/wizard/" + trainingId + "/probe/grade", {
       method: "POST",

@@ -118,7 +118,7 @@ async function sendSignal(trainingId: number, type: string) {
         <Card v-for="m in [
           { num: data.count, label: '今日任务' },
           { num: data.minutes + '′', label: '预计时长' },
-          { num: data.groups.length, label: '进行中的训练' },
+          { num: data.active_trainings ?? data.groups.length, label: '进行中的训练' },
         ]" :key="m.label" padding="sm" class="py-4 text-center">
           <div class="text-[22px] font-semibold tabular-nums">{{ m.num }}</div>
           <div class="mt-1 text-xs text-muted">{{ m.label }}</div>
@@ -153,7 +153,8 @@ async function sendSignal(trainingId: number, type: string) {
           >
             ⚠ 以下 {{ g.overdueCount }} 题均逾期（最早 {{ g.earliestOverdue }}）——按顺序从最早的一道开始即可，不用一次还清
           </div>
-          <div class="flex flex-col gap-2">
+          <!-- ui-list-polish：行去白框，分隔线由容器承担 -->
+          <div class="divide-y divide-line">
             <TaskCard
               v-for="t in g.tasks.filter((t) => !hiddenPlanIds.has(t.plan_id))"
               :key="t.plan_id"

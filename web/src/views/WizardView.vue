@@ -1,10 +1,17 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRouter } from "vue-router";
-import { wizardApi, type ClarifySession, type ProbePaper, type ProbeGrade } from "../api_wizard";
+import {
+  wizardApi,
+  type ClarifySession,
+  type ProbePaper,
+  type ProbeGrade,
+  type IngestProgress,
+  type KnowledgePoints,
+} from "../api_wizard";
 import type { SourceSummary } from "../api";
 import { api } from "../api";
-import { sourceStatusView, sourcesReady, readinessHint } from "../lib/sourceStatus";
+import { sourceStatusView, sourcesReady, readinessHint, pendingCount } from "../lib/sourceStatus";
 
 const router = useRouter();
 const step = ref(1);
@@ -123,7 +130,10 @@ const sourceTab = ref<"text" | "url" | "file">("text");
 const srcTitle = ref("");
 const srcContent = ref("");
 const srcUrl = ref("");
-const srcFile = ref<File | null>(null);
+const srcFiles = ref<File[]>([]);
+// 批量上传进度（2026-11-22 用户需求：一次选多个文件逐个上传解析）
+const uploadProgress = ref<{ done: number; total: number; current: string } | null>(null);
+const uploadFailed = ref<string[]>([]);
 const sources = ref<SourceSummary[]>([]);
 
 // 第 3 步：探测
@@ -131,12 +141,17 @@ const probePaper = ref<ProbePaper | null>(null);
 const probeAnswers = ref<string[]>([]);
 const probeGraded = ref<ProbeGrade | null>(null);
 const probeSkipped = ref(false);
+// 探测前知识点清单（ingest-progress-gate）：出题前让用户看到 AI 从资料里抽了什么
+const kpList = ref<KnowledgePoints | null>(null);
 
 // 第 4 步：完成
 const pathResult = ref<{ stages: number; items: number } | null>(null);
 const activated = ref(false);
 
-const tid = computed(() => session.value?.training_id ?? null);
+// 训练 id：会话恢复时 clarifyState 可能拿不到（老训练澄清状态已清），
+// resumedTid 兜底保证资料来源/探测步在无会话的情况下也能正常工作
+const resumedTid = ref<number | null>(null);
+const tid = computed(() => session.value?.training_id ?? resumedTid.value);
 
 // 进度持久化（用户报"刷新后回不到创建页"）：tid+step 存 localStorage，挂载时恢复
 const RESUME_KEY = "wizard-in-progress";
@@ -151,6 +166,7 @@ function clearProgress() {
 function abandonDraft() {
   clearProgress();
   session.value = null;
+  resumedTid.value = null;
   sources.value = [];
   step.value = 1;
   topic.value = "";
@@ -247,28 +263,113 @@ async function addSource() {
   }
 }
 
-async function uploadFile() {
-  if (!tid.value || !srcFile.value) return;
+async function uploadFiles() {
+  if (!tid.value || !srcFiles.value.length) return;
   busy.value = true;
   error.value = "";
+  uploadFailed.value = [];
+  const total = srcFiles.value.length;
+  let okCount = 0;
   try {
-    await wizardApi.uploadSource(tid.value, srcFile.value);
+    // 逐个上传解析（后端单文件同步解析；批量循环在前端做，便于逐个报结果）
+    for (let i = 0; i < srcFiles.value.length; i++) {
+      const file = srcFiles.value[i];
+      uploadProgress.value = { done: i, total, current: file.name };
+      try {
+        await wizardApi.uploadSource(tid.value, file);
+        okCount += 1;
+      } catch (e: any) {
+        uploadFailed.value.push(`${file.name}：${e.message || "上传失败"}`);
+      }
+    }
     const res = await api.sources(tid.value);
     sources.value = res.sources;
-    srcFile.value = null;
-  } catch (e: any) {
-    error.value = e.message || "上传失败";
+    srcFiles.value = [];
+    if (uploadFailed.value.length) {
+      error.value = `${okCount}/${total} 成功。失败：` + uploadFailed.value.join("；");
+    } else if (hasPendingSources.value) {
+      // MinerU 云端解析在后台进行（ingest-progress-gate）：轮询会自动更新状态
+      toast(`已上传 ${okCount} 份——AI 读取中，完成后自动更新`);
+    } else {
+      toast(`已上传并解析 ${okCount} 份资料`);
+    }
   } finally {
+    uploadProgress.value = null;
     busy.value = false;
   }
 }
 
 function onFileChange(e: Event) {
   const input = e.target as HTMLInputElement;
-  srcFile.value = input.files && input.files[0] ? input.files[0] : null;
+  srcFiles.value = input.files ? Array.from(input.files) : [];
+  uploadFailed.value = [];
 }
 
-// 资料就绪判定（探测出题的硬前提）：至少一份启用+解析成功+有切片
+const refreshingSources = ref(false);
+async function refreshSources() {
+  if (!tid.value || refreshingSources.value) return;
+  refreshingSources.value = true;
+  try {
+    const res = await api.sources(tid.value);
+    sources.value = res.sources;
+  } catch (e: any) {
+    toast(e.message || "刷新失败");
+  } finally {
+    refreshingSources.value = false;
+  }
+}
+
+// 读取进度自动轮询（change ingest-progress-gate）：有「读取中」资料时 3s 一拉，
+// 全部到终态自动停止；进度口径来自专用端点（服务端聚合），逐份状态同步回 sources。
+const ingestSummary = ref<IngestProgress["aggregate"] | null>(null);
+let ingestTimer: number | null = null;
+
+function stopIngestPolling() {
+  if (ingestTimer !== null) {
+    window.clearInterval(ingestTimer);
+    ingestTimer = null;
+  }
+}
+
+async function pollIngest() {
+  if (!tid.value) return;
+  try {
+    const res = await wizardApi.ingestProgress(tid.value);
+    ingestSummary.value = res.aggregate;
+    for (const row of res.sources) {
+      const cur = sources.value.find((s) => s.id === row.id);
+      if (!cur) continue;
+      cur.parse_status = row.parse_status;
+      cur.chunk_count = row.chunk_count;
+      cur.parse_error = row.parse_error;
+      cur.enabled = row.enabled ? 1 : 0;
+    }
+  } catch {
+    /* 网络抖动：下一轮再拉 */
+  }
+  if (ingestSummary.value?.all_settled) stopIngestPolling();
+}
+
+const hasPendingSources = computed(() => pendingCount(sources.value) > 0);
+
+watch(
+  () => [tid.value, hasPendingSources.value] as const,
+  ([active, pending]) => {
+    stopIngestPolling();
+    if (active && pending) {
+      void pollIngest();
+      ingestTimer = window.setInterval(() => void pollIngest(), 3000);
+    } else if (active && !pending && !ingestSummary.value?.all_settled) {
+      // 首次进入且无 pending：拉一次聚合，把汇总口径挂上（供进度行展示）
+      void pollIngest();
+    }
+  },
+  { immediate: true }
+);
+
+onUnmounted(stopIngestPolling);
+
+// 资料就绪判定（探测出题的硬前提）：全部资料到终态（失败不阻塞）且至少一份就绪
 const probeReady = computed(() => sourcesReady(sources.value));
 
 async function gotoProbe() {
@@ -279,6 +380,15 @@ async function gotoProbe() {
       sources.value = res.sources;
     } catch {
       /* 网络失败时按现有列表判定 */
+    }
+  }
+  // 探测前知识点清单（与出题同口径，只读）：让用户先看到「AI 从资料里抽了什么」
+  kpList.value = null;
+  if (tid.value) {
+    try {
+      kpList.value = await wizardApi.knowledgePoints(tid.value);
+    } catch {
+      /* 清单失败不阻塞探测 */
     }
   }
   step.value = 3;
@@ -371,18 +481,31 @@ onMounted(async () => {
       resumed.value = true;
       toast("已回到上次的创建进度");
     } else if (t.status === "confirmed") {
-      // 目标已确认：恢复到资料来源步（探测可重新生成）
-      session.value = await wizardApi.clarifyState(savedTid);
+      // 目标已确认：恢复到资料来源/探测步。修复（wizard-resume-fix）：
+      // clarifyState 只是「拿会话详情」的可选动作——老训练澄清状态可能已不存在
+      // （404），绝不能因为它失败就把整个恢复流程清空（tid 用恢复键兜底）。
+      resumedTid.value = savedTid;
       const res = await api.sources(savedTid);
       sources.value = res.sources;
-      step.value = Math.max(2, Math.min(savedStep || 2, 2));
+      if (savedStep === 3) {
+        // 探测步恢复：知识点清单与第 2 步就绪态一并拉齐
+        step.value = 3;
+        try {
+          kpList.value = await wizardApi.knowledgePoints(savedTid);
+        } catch {
+          kpList.value = null;
+        }
+      } else {
+        step.value = 2;
+      }
       resumed.value = true;
-      toast("已回到资料来源步骤——完成理解探测即可激活训练");
+      toast("已回到上次的创建进度——资料与切片都在，继续即可");
     } else {
       // 已激活/完成：向导使命结束
       localStorage.removeItem(RESUME_KEY);
     }
   } catch (e: any) {
+    // 只有「训练不存在/不可见/网络失败」才清恢复键——会话详情缺失不再走到这里
     localStorage.removeItem(RESUME_KEY);
   }
 });
@@ -512,7 +635,7 @@ const STATE_LABEL: Record<string, string> = {
       <div class="card-title" style="margin-bottom: 6px;">给训练配资料</div>
       <p style="color: var(--muted); font-size: 13.5px; margin-bottom: 14px;">
         出题与探测只依据这些资料（不考资料之外的内容）。三种来源，加多少都行——
-        <b>至少一份资料解析成功（有切片）才能进入理解探测</b>。
+        <b>全部资料读取完成后才能进入理解探测</b>（失败的资料不阻塞，但不参与出题）。
       </p>
 
       <div class="section-switch" style="margin-bottom: 14px;">
@@ -532,14 +655,40 @@ const STATE_LABEL: Record<string, string> = {
         <p style="font-size: 12.5px; color: var(--faint); margin-top: 8px;">会保存网页正文快照（ADR-0008），原网址可追溯。</p>
       </template>
       <template v-else>
-        <div class="field"><label>文件（PDF / Word / Excel / Markdown）</label><input type="file" class="input" @change="onFileChange" /></div>
-        <button class="btn primary sm" :disabled="busy || !srcFile" @click="uploadFile">{{ busy ? '解析中…' : '上传并解析' }}</button>
+        <div class="field">
+          <label>文件（PDF / Word / Excel / Markdown）——可一次多选</label>
+          <input type="file" class="input" multiple @change="onFileChange" />
+          <div v-if="srcFiles.length" style="font-size: 12.5px; color: var(--muted); margin-top: 6px;">
+            已选 {{ srcFiles.length }} 个文件：{{ srcFiles.map((f) => f.name).join("、") }}
+          </div>
+          <div v-if="uploadProgress" style="font-size: 12.5px; color: var(--primary); margin-top: 6px;">
+            上传解析中 {{ uploadProgress.done + 1 }}/{{ uploadProgress.total }}：{{ uploadProgress.current }}
+          </div>
+          <div v-if="uploadFailed.length" style="font-size: 12.5px; color: var(--danger); margin-top: 6px;">
+            {{ uploadFailed.join("；") }}
+          </div>
+        </div>
+        <button class="btn primary sm" :disabled="busy || !srcFiles.length" @click="uploadFiles">{{ busy ? '解析中…' : `上传并解析（${srcFiles.length} 个）` }}</button>
       </template>
 
       <div v-if="sources.length" style="margin-top: 18px;">
-        <div style="font-size: 13px; font-weight: 600; color: var(--muted); margin-bottom: 6px;">
-          已添加 {{ sources.length }} 份 · 每份资料走到哪一步：
-          上传 ✓ → 解析 ✓ → 切片（见各条状态）
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px;">
+          <div style="font-size: 13px; font-weight: 600; color: var(--muted);">
+            已添加 {{ sources.length }} 份 · 每份资料走到哪一步：
+            上传 ✓ → AI 读取 ✓ → 知识点（见各条状态）
+          </div>
+          <button
+            class="btn ghost sm"
+            :disabled="refreshingSources"
+            title="读取进度每 3 秒自动刷新，也可手动刷新"
+            @click="refreshSources"
+          >{{ refreshingSources ? '刷新中…' : '↻ 刷新' }}</button>
+        </div>
+        <div
+          v-if="hasPendingSources && ingestSummary"
+          style="font-size: 12.5px; color: var(--primary); margin-bottom: 8px;"
+        >
+          AI 读取进度：已完成 {{ ingestSummary.ready + ingestSummary.failed }}/{{ ingestSummary.total }} 份（{{ ingestSummary.pending }} 份读取中<template v-if="ingestSummary.failed">、{{ ingestSummary.failed }} 份失败</template>）——完成后自动进入可探测状态
         </div>
         <div v-for="s in sources" :key="s.id" class="list-item" style="cursor: default; align-items: flex-start;">
           <span style="margin-top: 2px;">{{ s.type === 'user_paste' ? '粘贴' : s.type === 'web_url' ? '链接' : s.type === 'user_upload' ? '文件' : 'AI 生成' }}</span>
@@ -555,7 +704,8 @@ const STATE_LABEL: Record<string, string> = {
       </div>
 
       <div style="display: flex; gap: 8px; margin-top: 16px; align-items: center; flex-wrap: wrap;">
-        <button class="btn ghost sm" @click="step = 1">← 上一步</button>
+        <!-- 已确认目标的恢复态没有澄清会话——不提供回第 1 步（防孤儿草稿） -->
+        <button v-if="session || !resumedTid" class="btn ghost sm" @click="step = 1">← 上一步</button>
         <button class="btn primary" :disabled="!probeReady || busy" @click="gotoProbe">下一步：理解探测 →</button>
         <span v-if="!probeReady" style="font-size: 12.5px; color: var(--warn);">{{ readinessHint(sources) }}</span>
       </div>
@@ -573,6 +723,29 @@ const STATE_LABEL: Record<string, string> = {
         <div v-if="!probeReady" class="error-tip" style="margin-bottom: 12px;">
           {{ readinessHint(sources) }}
           <button class="btn ghost sm" style="margin-left: 8px;" @click="step = 2">← 回资料来源</button>
+        </div>
+        <div
+          v-if="kpList"
+          style="border: 1px solid var(--border, #e4e4e7); border-radius: 10px; padding: 12px 14px; margin-bottom: 14px;"
+        >
+          <div style="font-size: 13px; font-weight: 600; color: var(--muted); margin-bottom: 8px;">
+            从资料抽取的知识点（出题只考这些）
+          </div>
+          <div v-for="p in kpList.points" :key="p.heading_path" style="margin-bottom: 8px;">
+            <div style="font-size: 13.5px;">{{ p.name }}</div>
+            <div style="font-size: 12px; color: var(--faint); margin-top: 1px;">
+              {{ p.heading_path }}<template v-if="p.sources.length"> · 来自 {{ p.sources.join("、") }}</template>
+            </div>
+          </div>
+          <div
+            v-if="kpList.total > kpList.points.length"
+            style="font-size: 12.5px; color: var(--warn); margin-top: 4px;"
+          >
+            共 {{ kpList.total }} 个知识点，本次探测覆盖前 {{ kpList.points.length }} 个（按资料顺序）。
+          </div>
+          <div v-if="!kpList.points.length" style="font-size: 12.5px; color: var(--warn);">
+            还没有就绪资料的知识点——先回上一步补资料。
+          </div>
         </div>
         <button class="btn primary" :disabled="busy || !probeReady" @click="generateProbe">
           {{ busy ? 'AI 出题中…' : '开始探测出题' }}

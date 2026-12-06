@@ -74,6 +74,8 @@ export type TodayTask = {
   last_score?: number | null;
   mastery?: number | null;
   difficulty_tier?: number | null;
+  // 题目来源文档（question-source-trace）：回指切片 → 文档标题+标题路径
+  source_docs?: { title: string; heading_path: string }[];
 };
 
 export type PointSpec = {
@@ -94,6 +96,7 @@ export type TodayGroup = {
 };
 
 export type TodayResponse = {
+  active_trainings?: number;
   viewer: Viewer | null;
   count: number;
   minutes: number;
@@ -126,7 +129,7 @@ export type DashboardResponse = {
   total_active: number;
   total_all: number;
   avg_baseline: number | null;
-  activity: { date: string; count: number }[];
+  activity: { date: string; count: number; trainings?: number; knowledge_points?: number }[];
 };
 
 export type WeeklyMetrics = {
@@ -227,6 +230,24 @@ export type SourceSummary = {
   parse_error?: string | null;
   origin_url: string | null;
   owner_user_id?: number | null;
+};
+
+// 运行时环境配置（runtime-model-config）：key/token 打码（configured+hint+source）
+export type ConfigField = {
+  value?: string;
+  configured?: boolean;
+  hint?: string;
+  source: "db" | "env" | "none" | "default" | string;
+};
+
+export type RuntimeConfigView = {
+  llm: { api_key: ConfigField; base_url: ConfigField; model: ConfigField };
+  mineru: {
+    api_token: ConfigField;
+    base_url: ConfigField;
+    model_version: ConfigField;
+    enabled: ConfigField;
+  };
 };
 
 export type AnswerResult = {
@@ -487,10 +508,10 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ reason }),
     }),
-  pregenerateQuestions: (trainingId: number) =>
-    request<{ generated: number; total: number; skipped?: string }>(
+  pregenerateQuestions: (trainingId: number, body?: { scope?: string; round?: number }) =>
+    request<{ started: boolean; total: number; scope?: string }>(
       "/api/trainings/" + trainingId + "/questions/pregenerate",
-      { method: "POST" }
+      { method: "POST", body: body ? JSON.stringify(body) : undefined }
     ),
   deleteTraining: (trainingId: number) =>
     request<{ ok: boolean }>("/api/trainings/" + trainingId, { method: "DELETE" }),
@@ -498,6 +519,17 @@ export const api = {
     request<{ ok: boolean; status: string }>("/api/trainings/" + trainingId + "/archive", {
       method: "POST",
     }),
+  // 资料总览「查看内容」（overview-and-coach-intro）：快照原文（20000 字截断）
+  getSourceContent: (sourceId: number) =>
+    request<{
+      id: number;
+      title: string;
+      type: string;
+      parse_status: string;
+      chunk_count: number;
+      snapshot_text: string;
+      truncated: boolean;
+    }>("/api/sources/" + sourceId + "/content"),
   questionsOverview: (trainingId: number) =>
     request<{
       count: number;
@@ -509,8 +541,15 @@ export const api = {
         practiced_count: number;
         status: string | null;
         in_cooldown: boolean;
+        // 题目来源（question-source-trace）：回指切片聚合出的文档归属
+        sources: { source_id: number; title: string; heading_path: string; chunk_ids: number[] }[];
+        has_trace: boolean;
       }[];
     }>("/api/trainings/" + trainingId + "/questions"),
+  getChunks: (ids: number[]) =>
+    request<{
+      chunks: { id: number; text: string; heading_path: string; source_title: string }[];
+    }>("/api/chunks?ids=" + ids.join(",")),
   editPoints: (planId: number, points: PointSpec[]) =>
     request<{ ok: boolean; points: PointSpec[] }>(
       "/api/plan-items/" + planId + "/points",
@@ -544,6 +583,34 @@ export const api = {
     request<{ ok: boolean; preferences: Record<string, string> }>("/api/preferences", {
       method: "PUT",
       body: JSON.stringify({ values }),
+    }),
+  // 运行时环境配置（runtime-model-config）：key/token 打码，明文不回传
+  getRuntimeConfig: () => request<RuntimeConfigView>("/api/runtime-config"),
+  putRuntimeConfig: (body: {
+    llm?: Record<string, string>;
+    mineru?: Record<string, string | boolean>;
+  }) =>
+    request<RuntimeConfigView>("/api/runtime-config", {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+  testMineru: () =>
+    request<{ ok: boolean; detail: string }>("/api/runtime-config/mineru/test", {
+      method: "POST",
+    }),
+  // 我的模型接入（per-user-model-config）：任何登录用户读写自己的覆盖
+  getMyRuntimeConfig: () => request<RuntimeConfigView>("/api/my/runtime-config"),
+  putMyRuntimeConfig: (body: {
+    llm?: Record<string, string>;
+    mineru?: Record<string, string | boolean>;
+  }) =>
+    request<RuntimeConfigView>("/api/my/runtime-config", {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+  testMyMineru: () =>
+    request<{ ok: boolean; detail: string }>("/api/my/runtime-config/mineru/test", {
+      method: "POST",
     }),
   setVisibility: (
     trainingId: number,

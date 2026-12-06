@@ -16,34 +16,62 @@ const loading = ref(true);
 const heatCells = computed(() => {
   const act = data.value?.activity || [];
   if (!act.length) return [];
-  const byDate = new Map(act.map((a) => [a.date, a.count]));
-  const today = new Date();
-  // 起点：13 周前的周一（对齐列）
-  const start = new Date(today);
-  start.setDate(today.getDate() - 90);
-  start.setDate(start.getDate() - ((start.getDay() + 6) % 7)); // 回退到周一
-  const cells: { date: string; count: number; level: number; future: boolean; label: string }[] = [];
   const localIso = (d: Date) =>
     `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-  for (let d = new Date(start); d <= today; d.setDate(d.getDate() + 1)) {
-    const iso = localIso(d);
-    const count = byDate.get(iso) || 0;
+  const cells: {
+    date: string;
+    count: number;
+    trainings: number;
+    knowledge_points: number;
+    level: number;
+    future: boolean;
+    label: string;
+  }[] = [];
+  // 首列对齐周一：起始日之前的前导隐藏格
+  const firstDate = new Date(act[0].date + "T00:00:00");
+  const lead = (firstDate.getDay() + 6) % 7;
+  for (let i = 0; i < lead; i++) {
+    cells.push({ date: "", count: 0, trainings: 0, knowledge_points: 0, level: 0, future: true, label: "" });
+  }
+  for (const a of act) {
+    const count = a.count || 0;
     const level = count === 0 ? 0 : count <= 2 ? 1 : count <= 5 ? 2 : count <= 9 ? 3 : 4;
+    const d = new Date(a.date + "T00:00:00");
     cells.push({
-      date: iso,
+      date: a.date,
       count,
+      trainings: (a as any).trainings || 0,
+      knowledge_points: (a as any).knowledge_points || 0,
       level,
       future: false,
-      label: `${d.getMonth() + 1}月${d.getDate()}日：${count} 题`,
+      label: `${d.getMonth() + 1}月${d.getDate()}日`,
     });
   }
   // 本周剩余天数补隐藏格（保持 7 行网格对齐）
+  const today = new Date();
   const dow = (today.getDay() + 6) % 7;
   for (let i = dow + 1; i <= 6; i++) {
-    cells.push({ date: "", count: 0, level: 0, future: true, label: "" });
+    cells.push({ date: "", count: 0, trainings: 0, knowledge_points: 0, level: 0, future: true, label: "" });
   }
   return cells;
 });
+
+// 悬停小窗（用户拍板：显示当天练了几个训练 / 几个知识点 / 几道题）
+const heatTip = ref<{ x: number; y: number; text: string } | null>(null);
+
+function onHeatEnter(e: MouseEvent, c: { date: string; count: number; trainings: number; knowledge_points: number; label: string }) {
+  if (!c.date) return;
+  const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+  const text =
+    c.count === 0
+      ? `${c.label} · 当天没有练习记录`
+      : `${c.label} · 练了 ${c.trainings} 个训练 · ${c.knowledge_points} 个知识点 · ${c.count} 道题`;
+  heatTip.value = { x: rect.left + rect.width / 2, y: rect.top, text };
+}
+
+function onHeatLeave() {
+  heatTip.value = null;
+}
 const heatTotal = computed(() => (data.value?.activity || []).reduce((s, a) => s + a.count, 0));
 
 const knowledgeSummary = computed(() => {
@@ -162,22 +190,27 @@ onMounted(load);
       <Card class="mt-4">
         <div class="mb-3 flex items-center gap-2">
           <div class="text-[15px] font-semibold">训练热力</div>
-          <Badge>近 13 周 · {{ heatTotal }} 题</Badge>
+          <Badge>近半年 · {{ heatTotal }} 题</Badge>
           <Badge v-if="knowledgeSummary" tone="info">知识点 {{ knowledgeSummary.covered }}/{{ knowledgeSummary.total }} 已覆盖</Badge>
         </div>
-        <div v-if="heatCells.length" class="heat-grid">
+        <div v-if="heatCells.length" class="heat-grid" @mouseleave="onHeatLeave">
           <div
             v-for="(c, i) in heatCells"
             :key="i"
             class="heat-cell"
             :class="[c.level ? 'l' + c.level : '', { future: c.future }]"
-            :title="c.label"
+            @mouseenter="onHeatEnter($event, c)"
           />
         </div>
+        <div
+          v-if="heatTip"
+          class="heat-tip"
+          :style="{ left: heatTip.x + 'px', top: heatTip.y + 'px' }"
+        >{{ heatTip.text }}</div>
         <div class="mt-2 flex items-center gap-1 text-xs text-faint">
           少
-          <span class="heat-cell" /><span class="heat-cell l1" /><span class="heat-cell l2" />
-          <span class="heat-cell l3" /><span class="heat-cell l4" />
+          <span class="heat-cell heat-legend-cell" /><span class="heat-cell heat-legend-cell l1" /><span class="heat-cell heat-legend-cell l2" />
+          <span class="heat-cell heat-legend-cell l3" /><span class="heat-cell heat-legend-cell l4" />
           多
         </div>
       </Card>
@@ -186,11 +219,12 @@ onMounted(load);
         <Compass class="mx-auto mb-2 h-6 w-6" /> 还没有训练——去「新建训练」开始第一课。
       </div>
 
-      <TransitionGroup name="card-fade" tag="div" class="mt-4 flex flex-col gap-3">
+      <!-- ui-list-polish：行去白框——单容器 + 分隔线 + hover 变面 -->
+      <TransitionGroup name="card-fade" tag="div" class="card mt-4" style="padding: 0; overflow: hidden;">
         <div
           v-for="t in data.trainings"
           :key="t.training_id"
-          class="cursor-pointer rounded-lg border border-line bg-surface p-5 transition-colors hover:bg-surface-2"
+          class="cursor-pointer border-b border-line px-5 py-4 transition-colors last:border-b-0 hover:bg-surface-2"
           @click="openTraining(t.training_id)"
         >
           <div class="mb-2 flex items-center justify-between gap-3">
@@ -207,13 +241,14 @@ onMounted(load);
             <span>最近活跃 {{ relDay(t.last_active_at) }}</span>
           </div>
           <div v-if="(t.knowledge_points || []).length" class="mt-2 flex flex-wrap gap-1.5">
-            <Badge
-              v-for="kp in (t.knowledge_points || []).slice(0, 8)"
+            <span
+              v-for="kp in (t.knowledge_points || []).slice(0, 5)"
               :key="kp.name"
-              :tone="kp.covered ? 'ok' : 'default'"
+              class="rounded-full px-2 py-0.5 text-xs leading-none"
+              :class="kp.covered ? 'bg-ok-weak text-ok' : 'bg-surface-2 text-muted'"
               :title="kp.covered ? '已覆盖（有通过记录）' : '未覆盖'"
-            >{{ kp.covered ? '✓ ' : '' }}{{ kp.name }}</Badge>
-            <Badge v-if="(t.knowledge_points || []).length > 8">+{{ (t.knowledge_points || []).length - 8 }}</Badge>
+            >{{ kp.covered ? '✓ ' : '' }}{{ kp.name }}</span>
+            <span v-if="(t.knowledge_points || []).length > 5" class="rounded-full bg-surface-2 px-2 py-0.5 text-xs leading-none text-muted">+{{ (t.knowledge_points || []).length - 5 }}</span>
           </div>
           <div class="mt-2.5 h-1.5 overflow-hidden rounded-full bg-surface-2">
             <i class="block h-full rounded-full bg-primary transition-all" :style="{ width: pct(t) + '%' }" />
@@ -236,16 +271,56 @@ onMounted(load);
 </template>
 
 <style scoped>
-/* 热力档位（页内局部样式；暗色走 .dark 的 ok 色提亮，design D2） */
-.heat-grid { display: grid; grid-template-rows: repeat(7, 1fr); grid-auto-flow: column; gap: 3px; }
-.heat-cell { width: 11px; height: 11px; border-radius: 2px; background: var(--color-surface-2); }
-.heat-cell.l1 { background: rgba(14, 124, 107, 0.30); }
-.heat-cell.l2 { background: rgba(14, 124, 107, 0.55); }
-.heat-cell.l3 { background: rgba(14, 124, 107, 0.80); }
-.heat-cell.l4 { background: var(--color-primary); }
-.dark .heat-cell.l1 { background: rgba(23, 181, 151, 0.18); }
-.dark .heat-cell.l2 { background: rgba(23, 181, 151, 0.38); }
-.dark .heat-cell.l3 { background: rgba(23, 181, 151, 0.62); }
-.dark .heat-cell.l4 { background: rgba(44, 199, 170, 0.9); }
+/* 热力档位（页内局部样式；暗色走 .dark 的 ok 色提亮，design D2）。
+   用户拍板：格子放大、紧挨不留空——8 周窗口 + 1fr 列宽铺满卡片 + 1px 发丝间隔 */
+.heat-grid {
+  display: grid;
+  grid-template-rows: repeat(7, 1fr);
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  gap: 2px;
+}
+.heat-cell {
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  border-radius: 6px;
+  background: var(--color-surface-2);
+  transition: transform 150ms ease-out, filter 150ms ease-out;
+}
+.heat-cell:hover:not(.future) {
+  transform: scale(1.18);
+  filter: brightness(0.94) saturate(1.15);
+  z-index: 1;
+}
+.heat-tip {
+  position: fixed;
+  transform: translate(-50%, calc(-100% - 6px));
+  background: var(--color-ink);
+  color: #fff;
+  font-size: 12px;
+  line-height: 1.4;
+  padding: 6px 10px;
+  border-radius: 6px;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 70;
+  box-shadow: var(--shadow-md);
+}
+.heat-cell.l1 { background: rgba(20, 154, 132, 0.22); }
+.heat-cell.l2 { background: rgba(20, 154, 132, 0.40); }
+.heat-cell.l3 { background: rgba(20, 154, 132, 0.62); }
+.heat-cell.l4 { background: #35a392; }
+.dark .heat-cell.l1 { background: rgba(23, 181, 151, 0.16); }
+.dark .heat-cell.l2 { background: rgba(23, 181, 151, 0.34); }
+.dark .heat-cell.l3 { background: rgba(23, 181, 151, 0.56); }
+.dark .heat-cell.l4 { background: rgba(64, 205, 178, 0.92); }
 .heat-cell.future { visibility: hidden; }
+/* 图例格子固定小尺寸（不随网格 1fr 放大） */
+.heat-legend-cell {
+  width: 13px;
+  height: 13px;
+  aspect-ratio: auto;
+  border-radius: 4px;
+  flex: none;
+}
 </style>

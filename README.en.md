@@ -73,8 +73,8 @@ You need Python 3.12, Node.js 20 or later, and a model service compatible with t
 (DeepSeek by default; it also starts without a key, see [FAQ](#faq)).
 
 ```bash
-git clone https://github.com/q1ngn1ng-web/trainer.git
-cd trainer
+git clone https://github.com/q1ngn1ng-web/personal_trainer_agent.git
+cd personal_trainer_agent
 
 # 1) Backend dependencies (needs uv: https://docs.astral.sh/uv/ ; `pip install uv` works too)
 uv venv && source .venv/bin/activate
@@ -97,7 +97,7 @@ Open <http://127.0.0.1:8501> and register an account to get started. Accounts an
 Run the start command from the project root, otherwise `.env` is not read.
 
 **On networks in mainland China**, direct access to PyPI and the npm registry can be extremely slow or time out, and
-cloning can be slow too. If cloning stalls, use the SSH address `git@github.com:q1ngn1ng-web/trainer.git`; add mirrors to
+cloning can be slow too. If cloning stalls, use the SSH address `git@github.com:q1ngn1ng-web/personal_trainer_agent.git`; add mirrors to
 the two install commands:
 
 ```bash

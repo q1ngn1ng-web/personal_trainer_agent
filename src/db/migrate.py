@@ -777,6 +777,11 @@ def migrate(conn: sqlite3.Connection) -> list[str]:
     sessions_sql = _table_sql(conn, "sessions")
     needs_sessions_org_null = bool(sessions_sql) and "org_id INTEGER NOT NULL" in sessions_sql
 
+    # 演示种子账号占位修正（change runtime-model-config，用户 2026-11-29 拍板）：
+    # 2026-09-21 的演示账号（*@company.com）以 org_admin/admin 占着管理位，真实用户
+    # 被挡在环境配置等管理能力之外——降级演示账号，把日常账号 q1ng 升为 org_admin。
+    needs_seed_role_fix = _needs_seed_role_fix(conn)
+
     account_columns = {
         table: cols for table, cols in _ACCOUNT_COLUMNS.items() if _column_names(conn, table)
     }
@@ -803,6 +808,7 @@ def migrate(conn: sqlite3.Connection) -> list[str]:
         or needs_share_open_level
         or needs_memberships
         or needs_sessions_org_null
+        or needs_seed_role_fix
     ):
         return applied
 
@@ -887,6 +893,9 @@ def migrate(conn: sqlite3.Connection) -> list[str]:
                     added = _add_missing_columns(conn, table, cols)
                     if added:
                         applied.append(f"{table}:account_columns")
+            if needs_seed_role_fix:
+                _fix_seed_admin_accounts(conn)
+                applied.append("memberships:seed_role_fix")
             conn.execute("COMMIT")
         except Exception:
             conn.execute("ROLLBACK")
@@ -901,6 +910,46 @@ def migrate(conn: sqlite3.Connection) -> list[str]:
         conn.isolation_level = previous_isolation
 
     return applied
+
+
+#: 演示种子账号（2026-09-21 创建，仅存在于线上库）：长期以 org_admin/admin 占位，
+#: 把真实日常账号挡在管理能力之外（runtime-model-config 引导期规则的死局样本）。
+_SEED_DEMO_DOMAIN = "@company.com"
+_SEED_PROMOTE_EMAIL = "admin@example.com"  # 公开副本占位  # 用户 2026-11-29 拍板：日常账号升 org_admin
+
+
+def _needs_seed_role_fix(conn: sqlite3.Connection) -> bool:
+    """检测演示种子账号是否仍占用管理位（只盯异常本身，保证全新库返回 False）。"""
+    if not _column_names(conn, "memberships") or not _column_names(conn, "users"):
+        return False
+    row = conn.execute(
+        "SELECT 1 FROM memberships m JOIN users u ON u.id = m.user_id "
+        "WHERE u.email LIKE ? AND m.role != 'member' LIMIT 1",
+        (f"%{_SEED_DEMO_DOMAIN}",),
+    ).fetchone()
+    return row is not None
+
+
+def _fix_seed_admin_accounts(conn: sqlite3.Connection) -> None:
+    """降级演示种子账号为 member，并把日常账号 q1ng 升为 org_admin（幂等）。"""
+    cursor = conn.execute(
+        "UPDATE memberships SET role = 'member' WHERE role != 'member' AND user_id IN "
+        "(SELECT id FROM users WHERE email LIKE ?)",
+        (f"%{_SEED_DEMO_DOMAIN}",),
+    )
+    if cursor.rowcount:
+        logger.info(
+            "migrate: demoted %d demo seed account(s) (%s) to member",
+            cursor.rowcount,
+            _SEED_DEMO_DOMAIN,
+        )
+    cursor = conn.execute(
+        "UPDATE memberships SET role = 'org_admin' WHERE user_id IN "
+        "(SELECT id FROM users WHERE email = ?) AND status = 'active' AND role != 'org_admin'",
+        (_SEED_PROMOTE_EMAIL,),
+    )
+    if cursor.rowcount:
+        logger.info("migrate: promoted %s to org_admin", _SEED_PROMOTE_EMAIL)
 
 
 __all__ = ["migrate"]

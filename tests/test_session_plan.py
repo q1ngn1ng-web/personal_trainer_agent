@@ -594,5 +594,98 @@ class TestDashboardVisibilityScoping(unittest.TestCase):
         self.assertEqual(row["status"], "archived")
 
 
+class TestProgressFromFacts(unittest.TestCase):
+    """坚持/今日进度从事实源计算（2026-11-23 用户报"去训练了却全 0"）。
+
+    旧实现读 daily_logs（Vue 全链路从不写）→ 新模型训练的坚持/今日恒 0。
+    """
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self._old_db = os.environ.get("DB_PATH")
+        os.environ["DB_PATH"] = str(Path(self._tmp.name) / "facts.db")
+        init_db()
+        self.training_id = queries.create_training(topic="事实源训练", status="active").id
+        _skeleton(self.training_id, count=4)  # 模块助手自身完成落库
+        plan_service.generate_plan_v2(
+            self.training_id, horizon_days=14, session_count=3
+        )
+        from src.services import answer_service, progress_service
+
+        self.answer_service = answer_service
+        self.progress_service = progress_service
+
+    def tearDown(self) -> None:
+        if self._old_db is None:
+            os.environ.pop("DB_PATH", None)
+        else:
+            os.environ["DB_PATH"] = self._old_db
+        self._tmp.cleanup()
+
+    def test_practice_updates_streak_and_today(self) -> None:
+        """练过之后：坚持 ≥1、今日已完成 ≥1（修复前恒 0）。"""
+        from src.services import progress_service
+
+        rounds = plan_service.training_plan_items(self.training_id)
+        task = rounds[0]
+        self.answer_service.ensure_question(task.plan_id)
+        self.answer_service.submit_answer(task.plan_id, "作答内容包含核心机制")
+
+        progress = self.progress_service.compute_training_progress(self.training_id)
+        self.assertGreaterEqual(progress.consecutive_days, 1, "练过 → 坚持天数 ≥1")
+        self.assertGreaterEqual(progress.today_completed, 1, "今日已完成 ≥1")
+        # 该项已练 → 今日 total ≥ completed
+        self.assertGreaterEqual(progress.today_total, progress.today_completed)
+
+    def test_early_practice_future_session_counts_today(self) -> None:
+        """提前练未来会话（due_date 在未来）也计入「今日已完成」。"""
+        from src.services import answer_service
+
+        rounds = sorted(
+            plan_service.training_plan_items(self.training_id),
+            key=lambda t: t.round_index,
+        )
+        future = [t for t in rounds if t.round_index == 3][:1]  # 最后一波（最远的 due）
+        self.assertTrue(future, "存在第 3 次会话可提前练")
+        self.answer_service.ensure_question(future[0].plan_id)
+        self.answer_service.submit_answer(future[0].plan_id, "提前练习")
+
+        progress = self.progress_service.compute_training_progress(self.training_id)
+        self.assertGreaterEqual(
+            progress.today_completed, 1, "提前练的作答计入「今日已完成」"
+        )
+
+    def test_today_active_trainings_matches_dashboard(self) -> None:
+        """今日页「进行中的训练」与仪表盘「活跃训练」同口径。"""
+        from fastapi.testclient import TestClient
+
+        client = TestClient(__import__("src.api.app", fromlist=["app"]).app)
+        client.post(
+            "/api/auth/register",
+            json={"email": "stat@example.com", "password": "password8", "display_name": "S"},
+        )
+        uid = queries.get_connection().execute(
+            "SELECT id FROM users WHERE email = 'stat@example.com'"
+        ).fetchone()[0]
+        conn = queries.get_connection()
+        try:
+            conn.execute(
+                "UPDATE trainings SET owner_user_id = ?, status = 'active' WHERE id = ?",
+                (uid, self.training_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        today_resp = client.get("/api/today").json()
+        dash_resp = client.get("/api/dashboard").json()
+        self.assertEqual(
+            today_resp.get("active_trainings"),
+            dash_resp["total_active"],
+            "两处「进行中/活跃」必须一致",
+        )
+        self.assertGreaterEqual(today_resp["active_trainings"], 1)
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

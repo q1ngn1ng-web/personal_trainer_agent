@@ -647,32 +647,107 @@ def training_plan_items(
 def questions_overview(
     training_id: int, *, conn: sqlite3.Connection | None = None
 ) -> list[dict[str, Any]]:
-    """题库总览：该训练全部题目与状态（不含参考答案——防背题）。"""
+    """题库总览：该训练全部题目与状态（不含参考答案——防背题）。
+
+    每题附带 `sources`（来源文档标题+标题路径，来自 source_chunk_ids 回指的
+    一次聚合查询，question-source-trace）；回指为空时 sources=[]（诚实标记，不编造）。
+    """
     active = _connect(conn)
     own = conn is None
     try:
         rows = active.execute(
             "SELECT item_key, knowledge_point, question_type, substr(question_text, 1, 200) "
-            "AS question_text, practiced_count, status, cooldown_until FROM question_bank "
+            "AS question_text, practiced_count, status, cooldown_until, source_chunk_ids "
+            "FROM question_bank "
             "WHERE training_id = ? ORDER BY knowledge_point, item_key",
             (int(training_id),),
         ).fetchall()
         today_iso = local_today().isoformat()
-        return [
-            {
-                "item_key": str(r["item_key"]),
-                "knowledge_point": r["knowledge_point"],
-                "question_type": r["question_type"] or "qa",
-                "question_text": r["question_text"],
-                "practiced_count": int(r["practiced_count"] or 0),
-                "status": r["status"] or "active",
-                "in_cooldown": bool(r["cooldown_until"] and str(r["cooldown_until"]) > today_iso),
-            }
-            for r in rows
-        ]
+
+        chunk_map = _chunk_doc_map(int(training_id), conn=active) if rows else {}
+        result = []
+        for r in rows:
+            seen: dict[tuple[str, str], dict[str, Any]] = {}
+            sources: list[dict[str, Any]] = []
+            for cid in _parse_chunk_ids(r["source_chunk_ids"]):
+                info = chunk_map.get(int(cid))
+                if not info:
+                    continue
+                key = (info["title"], info["heading_path"])
+                entry = seen.get(key)
+                if entry is None:
+                    entry = {**info, "chunk_ids": [int(cid)]}
+                    seen[key] = entry
+                    sources.append(entry)
+                else:
+                    entry["chunk_ids"].append(int(cid))
+            result.append(
+                {
+                    "item_key": str(r["item_key"]),
+                    "knowledge_point": r["knowledge_point"],
+                    "question_type": r["question_type"] or "qa",
+                    "question_text": r["question_text"],
+                    "practiced_count": int(r["practiced_count"] or 0),
+                    "status": r["status"] or "active",
+                    "in_cooldown": bool(r["cooldown_until"] and str(r["cooldown_until"]) > today_iso),
+                    "sources": sources,
+                    "has_trace": bool(sources),
+                }
+            )
+        return result
     finally:
         if own:
             active.close()
+
+
+def _parse_chunk_ids(raw: Any) -> list[int]:
+    """source_chunk_ids 宽松解析（JSON 数组或逗号分隔，与 explanation_service 同口径）。"""
+    if raw is None:
+        return []
+    values: Any
+    if isinstance(raw, list):
+        values = raw
+    else:
+        text = str(raw).strip()
+        if not text:
+            return []
+        try:
+            values = json.loads(text)
+        except (json.JSONDecodeError, ValueError):
+            values = [part for part in text.split(",") if part.strip()]
+    out = []
+    for v in values if isinstance(values, list) else []:
+        try:
+            out.append(int(v))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _chunk_doc_map(
+    training_id: int, *, conn: sqlite3.Connection | None = None
+) -> dict[int, dict[str, Any]]:
+    """训练下 chunk_id → {source_id, title, heading_path} 的一次聚合映射。"""
+    active = _connect(conn)
+    own = conn is None
+    try:
+        rows = active.execute(
+            "SELECT c.id, c.heading_path, s.id AS source_id, s.title "
+            "FROM source_chunks c JOIN sources s ON s.id = c.source_id "
+            "WHERE s.training_id = ?",
+            (int(training_id),),
+        ).fetchall()
+    finally:
+        if own:
+            active.close()
+    return {
+        int(r["id"]): {
+            "source_id": int(r["source_id"]),
+            "title": str(r["title"] or ""),
+            "heading_path": str(r["heading_path"] or ""),
+        }
+        for r in rows
+    }
 
 
 def question_meta(plan_id: int, *, conn: sqlite3.Connection | None = None) -> dict[str, Any]:
@@ -719,18 +794,45 @@ def _practiced_today_keys(
 
 
 def pregenerate_questions(
-    training_id: int, *, conn: sqlite3.Connection | None = None
+    training_id: int,
+    *,
+    scope: str = "all",
+    round_index: int | None = None,
+    today: date | None = None,
+    conn: sqlite3.Connection | None = None,
 ) -> dict[str, Any]:
-    """提前生成该训练全部未生成轮次的题目（"早早生成"，不再临时现出题）。
+    """提前生成未生成轮次的题目（"早早生成"，不再临时现出题）。
 
-    幂等：只处理 question 为空的轮次；模型不可用时直接跳过（不产出降级题目）。
-    后台任务调用——逐轮 LLM 生成，大训练耗时数分钟属预期。
+    scope（pregeneration-scope，2026-11-29 用户拍板：后面场次的题要等滚动重组
+    定型后再出，省 token 且让错题回炉进入后续题面）：
+    * "all"——全部未生成轮次（既有口径，端点默认保持兼容）；
+    * "due"——仅今天及逾期（/api/today 早早生成走此口径）；
+    * "round"——仅指定场次（round_index 必填，详情页「生成本场题目」走此口径）。
+
+    幂等：只处理 question 为空的轮次；模型不可用时直接跳过（不产出降级题目）——
+    守卫按训练属主的三层配置解析（per-user-model-config），与实际调用的 key 同源。
+    后台任务调用——逐题 LLM 生成，大训练耗时数分钟属预期。
     """
     from src.llm import client as llm_client
     from src.services.answer_service import ensure_question
 
-    if not llm_client.DEEPSEEK_API_KEY:
+    if scope not in ("all", "due", "round"):
+        raise ValueError(f"未知预生成范围：{scope}")
+    if scope == "round" and round_index is None:
+        raise ValueError("scope='round' 需要 round_index")
+
+    # 守卫与调用同源：按属主三层解析，而非 env 常量（UI 配 key 的用户不再被误判）
+    if not llm_client.resolved_for(training_id).get("api_key"):
         return {"skipped": "llm_unavailable", "generated": 0, "total": 0}
+
+    where_extra = ""
+    params: list[Any] = [int(training_id)]
+    if scope == "due":
+        where_extra = " AND due_date <= ? "
+        params.append((today or local_today()).isoformat())
+    elif scope == "round":
+        where_extra = " AND round_index = ? "
+        params.append(int(round_index or 0))
 
     active = _connect(conn)
     own = conn is None
@@ -739,9 +841,10 @@ def pregenerate_questions(
             int(r["id"])
             for r in active.execute(
                 "SELECT id FROM plan_items WHERE training_id = ? AND kind = 'train' "
-                "AND status = 'planned' AND (question IS NULL OR question = '') "
+                f"AND status = 'planned' AND (question IS NULL OR question = '') "
+                f"{where_extra} "
                 "ORDER BY due_date, round_index, id",
-                (int(training_id),),
+                params,
             ).fetchall()
         ]
         generated = 0
@@ -753,8 +856,14 @@ def pregenerate_questions(
             except Exception as exc:  # 单题失败不阻塞整批（留下次重试）
                 active.rollback()
                 logger.warning("pregenerate_questions: plan %s failed: %s", plan_id, exc)
-        logger.info("pregenerate_questions: training=%s generated=%s/%s", training_id, generated, len(ids))
-        return {"generated": generated, "total": len(ids)}
+        logger.info(
+            "pregenerate_questions: training=%s scope=%s generated=%s/%s",
+            training_id,
+            scope,
+            generated,
+            len(ids),
+        )
+        return {"generated": generated, "total": len(ids), "scope": scope}
     finally:
         if own:
             active.close()

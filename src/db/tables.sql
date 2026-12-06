@@ -412,6 +412,16 @@ CREATE TABLE IF NOT EXISTS app_settings (
     updated_at DATETIME
 );
 
+-- 用户级运行时配置（change per-user-model-config）：每人自己的模型/接口覆盖，
+-- 解析链 user > instance(app_settings) > env。键名与实例层一致，复用同一白名单。
+CREATE TABLE IF NOT EXISTS user_settings (
+    user_id INTEGER NOT NULL,
+    key TEXT NOT NULL,
+    value TEXT,
+    updated_at DATETIME,
+    PRIMARY KEY (user_id, key)
+);
+
 -- 按需解析：用户请求时才生成，必须引用资料来源（change learner-memory-and-grading 任务 6.1—6.2）
 CREATE TABLE IF NOT EXISTS explanations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

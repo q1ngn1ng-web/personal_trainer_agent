@@ -55,8 +55,8 @@ def sources_overview(
     own = conn is None
     try:
         rows = active.execute(
-            "SELECT s.checksum, s.title, s.type, s.parse_status, s.enabled, s.training_id, "
-            "t.topic AS training_topic, "
+            "SELECT s.id, s.checksum, s.title, s.type, s.parse_status, s.enabled, s.training_id, "
+            "t.topic AS training_topic, t.owner_user_id AS training_owner, t.visibility AS training_visibility, "
             "(SELECT COUNT(*) FROM source_chunks c WHERE c.source_id = s.id) AS chunk_count "
             "FROM sources s JOIN trainings t ON t.id = s.training_id ORDER BY s.id"
         ).fetchall()
@@ -80,13 +80,23 @@ def sources_overview(
                 "enabled": bool(r["enabled"]),
                 "chunk_total": 0,
                 "trainings": [],
+                "source_ids": [],
             },
         )
         g["chunk_total"] += int(r["chunk_count"] or 0)
-        g["trainings"].append({"training_id": tid, "topic": str(r["training_topic"] or "")})
+        g["trainings"].append(
+            {
+                "training_id": tid,
+                "topic": str(r["training_topic"] or ""),
+                "owner_user_id": r["training_owner"],
+                "visibility": str(r["training_visibility"] or "private"),
+            }
+        )
+        g["source_ids"].append(int(r["id"]))
     result = []
     for g in groups.values():
         g["reference_count"] = len(g["trainings"])
+        g["sample_source_id"] = g["source_ids"][0]
         result.append(g)
     result.sort(key=lambda x: (-x["reference_count"], x["title"]))
     return result
@@ -356,6 +366,111 @@ def create_source_from_file(
     return parse_source(source.id, conn=conn)
 
 
+def create_pending_source(
+    training_id: int,
+    *,
+    filename: str,
+    scope: str = "private",
+    conn: sqlite3.Connection | None = None,
+) -> Source:
+    """登记 parse_status='pending' 的来源（MinerU 异步解析占位，design D1）。
+
+    create_source 无 content 时本来就是 pending，这里只是显式化语义。
+    """
+    return create_source(
+        training_id,
+        type="user_upload",
+        title=filename,
+        origin=filename,
+        scope=scope,
+        conn=conn,
+    )
+
+
+def ingest_via_mineru(
+    source_id: int,
+    filename: str,
+    data: bytes,
+    *,
+    user_id: int | None = None,
+    conn: sqlite3.Connection | None = None,
+) -> Source:
+    """后台摄取（design D3）：MinerU → md → 切片；失败自动回落本地解析并显式标注。
+
+    凭据按上传者解析（per-user-model-config，``user_id`` = 上传者）。
+    MinerU 成功 → snapshot=md → ok；
+    MinerU 失败 → 本地 parse_file 兜底（成功 → ok + parse_error 标注回落原因；
+    本地也失败 → failed，两者原因都记录）。无部分生效——状态只落最终态。
+    """
+    from src.services import mineru_client
+
+    mineru_reason = ""
+    try:
+        md = mineru_client.convert_to_markdown(filename, data, user_id=user_id)
+    except Exception as exc:
+        mineru_reason = f"MinerU 失败：{exc}"
+        logger.warning("ingest_via_mineru: mineru failed for source %s (%s)", source_id, exc)
+        md = ""
+
+    if md:
+        active = _connect(conn)
+        own = conn is None
+        try:
+            active.execute(
+                "UPDATE sources SET snapshot_text = ?, parse_status = 'ok', parse_error = NULL "
+                "WHERE id = ?",
+                (md, int(source_id)),
+            )
+            if own:
+                active.commit()
+        finally:
+            if own:
+                active.close()
+        return parse_source(source_id, force=True, conn=conn)
+
+    # 回落本地解析（用户拍板 2）
+    from src.services.doc_parser import parse_file
+
+    try:
+        text = parse_file(filename, data)
+    except Exception as local_exc:
+        return mark_failed(
+            source_id,
+            f"{mineru_reason}；本地解析也失败：{local_exc}",
+            conn=conn,
+        ) or get_source(source_id, conn=conn)
+
+    active = _connect(conn)
+    own = conn is None
+    try:
+        active.execute(
+            "UPDATE sources SET snapshot_text = ? WHERE id = ?",
+            (text, int(source_id)),
+        )
+        if own:
+            active.commit()
+    finally:
+        if own:
+            active.close()
+    source = parse_source(source_id, force=True, conn=conn)
+    # 标注回落原因必须在 parse_source 之后写（它会清 parse_error）
+    fallback_note = f"{mineru_reason}，已回落本地解析"
+    active = _connect(conn)
+    own = conn is None
+    try:
+        active.execute(
+            "UPDATE sources SET parse_error = ? WHERE id = ?",
+            (fallback_note, int(source_id)),
+        )
+        if own:
+            active.commit()
+    finally:
+        if own:
+            active.close()
+    logger.info("ingest_via_mineru: source %s fell back to local parser", source_id)
+    return source
+
+
 def get_chunks_by_ids(
     chunk_ids: list[int], conn: sqlite3.Connection | None = None
 ) -> list[dict[str, Any]]:
@@ -370,7 +485,8 @@ def get_chunks_by_ids(
         rows = active.execute(
             f"""
             SELECT c.id, c.text, c.heading_path, c.ordinal,
-                   s.id AS source_id, s.title AS source_title, s.type AS source_type
+                   s.id AS source_id, s.title AS source_title, s.type AS source_type,
+                   s.training_id AS training_id
             FROM source_chunks c
             JOIN sources s ON s.id = c.source_id
             WHERE c.id IN ({placeholders})

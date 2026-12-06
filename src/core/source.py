@@ -83,17 +83,31 @@ def _split_long(text: str, max_chars: int) -> list[str]:
     return [piece for piece in pieces if piece.strip()]
 
 
+#: 内联样式标签（语雀/Word 导出噪音，change slice-noise-sanitize）：整标签剥离、
+#: 内部文本保留。只剥纯样式包裹标签，不动 <a>/<br>/表格等有语义的 HTML。
+_INLINE_STYLE_TAG_RE = re.compile(r"</?(?:font|span)\b[^>]*>", re.IGNORECASE)
+
+_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+
+
+def _strip_inline_style_tags(line: str) -> str:
+    return _INLINE_STYLE_TAG_RE.sub("", line)
+
+
 def split_markdown(text: str, *, max_chars: int = DEFAULT_MAX_CHARS) -> list[Chunk]:
     """按标题层级与段落边界切片。
 
     规则：标题改变层级时先落盘已积累的内容；超长内容递归切分并**保留标题前缀**。
     标题栈**按层级维护**——同级标题是兄弟而不是父子，否则会出现
     「A > B > C」这种把并列小节串成链条的错误路径。
+    清洗（change slice-noise-sanitize）：代码围栏之外的行先剥离内联样式标签
+    （font/span），标题行先清洗再匹配；围栏内一字不动；幂等。
     """
     chunks: list[Chunk] = []
     stack: list[tuple[int, str]] = []
     buffer: list[str] = []
     ordinal = 0
+    in_fence = False
 
     def flush() -> None:
         nonlocal ordinal, buffer
@@ -107,16 +121,24 @@ def split_markdown(text: str, *, max_chars: int = DEFAULT_MAX_CHARS) -> list[Chu
             ordinal += 1
 
     for raw_line in (text or "").splitlines():
-        match = _HEADING_RE.match(raw_line.strip())
+        if _FENCE_RE.match(raw_line):
+            in_fence = not in_fence
+            buffer.append(raw_line)
+            continue
+        line = raw_line if in_fence else _strip_inline_style_tags(raw_line)
+        match = _HEADING_RE.match(line.strip())
         if match:
-            flush()
             level = len(match.group(1))
             title = match.group(2).strip()
+            if not title:  # 标题文本被标签包空（如 `## <font></font>`）：按正文处理
+                buffer.append(line)
+                continue
+            flush()
             while stack and stack[-1][0] >= level:
                 stack.pop()
             stack.append((level, title))
             continue
-        buffer.append(raw_line)
+        buffer.append(line)
     flush()
     return chunks
 

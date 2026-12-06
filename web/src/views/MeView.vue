@@ -1,8 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, reactive, ref } from "vue";
 import { authState, logout } from "../auth";
-import { api } from "../api";
-import { getPref, setPref, prefLabel, type ThemePref } from "../theme";
+import { api, type RuntimeConfigView } from "../api";
 import { useRouter } from "vue-router";
 
 const router = useRouter();
@@ -23,6 +22,118 @@ const email = () => authState.viewer?.email || "";
 const orgId = computed(() => authState.viewer?.org_id ?? null);
 const role = computed(() => authState.viewer?.role ?? "member");
 
+// 模型接入配置（per-user-model-config）：mine=个人层（人人可用）；inst=实例默认层（管理员）。
+// 解析链 user > instance > env；key/token 打码（留空 = 不修改）。
+const PRESETS: Record<string, { base_url: string; model: string; label: string }> = {
+  deepseek: { label: "DeepSeek", base_url: "https://api.deepseek.com", model: "deepseek-chat" },
+  kimi: { label: "Kimi / Moonshot", base_url: "https://api.moonshot.cn/v1", model: "moonshot-v1-8k" },
+  glm: { label: "智谱 GLM", base_url: "https://open.bigmodel.cn/api/paas/v4", model: "glm-4-flash" },
+  dashscope: { label: "阿里云百炼（兼容端点）", base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen-flash" },
+  openai: { label: "OpenAI", base_url: "https://api.openai.com/v1", model: "gpt-4o-mini" },
+  openrouter: { label: "OpenRouter", base_url: "https://openrouter.ai/api/v1", model: "openai/gpt-4o-mini" },
+  custom: { label: "自定义（OpenAI 兼容）", base_url: "", model: "" },
+};
+
+const SOURCE_HINT: Record<string, string> = {
+  user: "我的配置",
+  instance: "实例默认",
+  env: "来自 .env",
+  none: "未配置",
+  default: "默认",
+};
+
+function makeConfigScope(kind: "mine" | "instance") {
+  const view = ref<RuntimeConfigView | null>(null);
+  const busy = ref(false);
+  const testing = ref(false);
+  const testResult = ref<{ ok: boolean; detail: string } | null>(null);
+  const preset = ref("custom");
+  const llmKey = ref("");
+  const llmBase = ref("");
+  const llmModel = ref("");
+  const mineruToken = ref("");
+  const mineruBase = ref("");
+  const mineruModel = ref("vlm");
+  const mineruEnabled = ref(false);
+
+  function sourceHint(f?: { source?: string; hint?: string }) {
+    if (!f) return "";
+    const label = SOURCE_HINT[f.source || "none"] || f.source;
+    if (f.configured && f.hint) return `${label}（····${f.hint}）`;
+    return label;
+  }
+
+  function apply(v: RuntimeConfigView) {
+    view.value = v;
+    llmBase.value = v.llm.base_url.value || "";
+    llmModel.value = v.llm.model.value || "";
+    mineruBase.value = v.mineru.base_url.value || "";
+    mineruModel.value = v.mineru.model_version.value || "vlm";
+    mineruEnabled.value = v.mineru.enabled.value;
+    llmKey.value = "";
+    mineruToken.value = "";
+  }
+
+  async function load() {
+    if (!authState.viewer) return;
+    try {
+      apply(kind === "mine" ? await api.getMyRuntimeConfig() : await api.getRuntimeConfig());
+    } catch {
+      view.value = null;
+    }
+  }
+
+  async function save() {
+    busy.value = true;
+    try {
+      const llm: Record<string, string> = { base_url: llmBase.value.trim(), model: llmModel.value.trim() };
+      if (llmKey.value.trim()) llm.api_key = llmKey.value.trim();
+      const mineru: Record<string, string | boolean> = {
+        base_url: mineruBase.value.trim(),
+        model_version: mineruModel.value,
+        enabled: String(mineruEnabled.value),
+      };
+      if (mineruToken.value.trim()) mineru.api_token = mineruToken.value.trim();
+      apply(
+        kind === "mine"
+          ? await api.putMyRuntimeConfig({ llm, mineru })
+          : await api.putRuntimeConfig({ llm, mineru })
+      );
+      toast(kind === "mine" ? "模型接入已保存——立即生效" : "实例默认已保存——立即生效");
+    } catch (e: any) {
+      toast(e.message || "保存失败");
+    } finally {
+      busy.value = false;
+    }
+  }
+
+  async function test() {
+    testing.value = true;
+    testResult.value = null;
+    try {
+      testResult.value = kind === "mine" ? await api.testMyMineru() : await api.testMineru();
+    } catch (e: any) {
+      testResult.value = { ok: false, detail: e.message || "测试失败" };
+    } finally {
+      testing.value = false;
+    }
+  }
+
+  function onPresetChange() {
+    const p = PRESETS[preset.value];
+    if (!p) return;
+    if (p.base_url) llmBase.value = p.base_url;
+    if (p.model) llmModel.value = p.model;
+  }
+
+  return { kind, view, busy, testing, testResult, preset, llmKey, llmBase, llmModel, mineruToken, mineruBase, mineruModel, mineruEnabled, sourceHint, load, save, test, onPresetChange };
+}
+
+const mine = reactive(makeConfigScope("mine"));
+const inst = reactive(makeConfigScope("instance"));
+// 实例默认卡可见性以 GET 成败为准（403 即隐藏），前端不复刻角色推断
+const canManageInstance = computed(() => inst.view !== null);
+
 // 我的小组（member-invite）：个人模式可建组/等邀请；admin+ 可拉人
 const invites = ref<{ membership_id: number; org_name: string; inviter_name: string | null }[]>([]);
 const orgName = ref("");
@@ -37,18 +148,7 @@ function toast(msg: string) {
   (window as any).__toast?.(msg);
 }
 
-// 外观（主题三态）：从顶栏迁移到个人中心 + 头像菜单（2026-11-22 用户要求）
-const themePref = ref<ThemePref>(getPref());
-const THEME_OPTIONS: { value: ThemePref; label: string; hint: string }[] = [
-  { value: "auto", label: "跟随系统", hint: "与操作系统亮暗保持一致" },
-  { value: "light", label: "浅色", hint: "默认亮色主题" },
-  { value: "dark", label: "深色", hint: "深灰蓝底 + 提亮状态色" },
-];
-function applyTheme(value: ThemePref) {
-  themePref.value = value;
-  setPref(value);
-  toast(`主题：${prefLabel[value]}`);
-}
+// 主题三态（外观设置）已随 Notion 纸面风格（纯浅色）退役
 
 async function loadOrg() {
   if (orgId.value == null) {
@@ -147,7 +247,11 @@ async function accept(membershipId: number) {
   }
 }
 
-onMounted(loadOrg);
+onMounted(() => {
+  void loadOrg();
+  void mine.load();
+  void inst.load();
+});
 </script>
 
 <template>
@@ -170,22 +274,6 @@ onMounted(loadOrg);
         </div>
       </div>
       <button v-if="authState.authEnabled" class="btn ghost" @click="doLogout">退出登录</button>
-    </div>
-
-    <!-- 外观设置 -->
-    <div v-if="authState.viewer" class="card">
-      <div class="card-title" style="margin-bottom: 8px;">外观</div>
-      <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-        <button
-          v-for="opt in THEME_OPTIONS"
-          :key="opt.value"
-          class="btn sm"
-          :class="themePref === opt.value ? 'primary' : 'ghost'"
-          :title="opt.hint"
-          @click="applyTheme(opt.value)"
-        >{{ opt.label }}</button>
-      </div>
-      <div style="font-size: 12px; color: var(--faint); margin-top: 6px;">当前：{{ prefLabel[themePref] }}——右上角头像菜单里也可以快速切换</div>
     </div>
 
     <!-- 我的邀请（被邀请人侧） -->
@@ -255,5 +343,220 @@ onMounted(loadOrg);
       </div>
     </div>
 
+    <!-- 我的模型接入（per-user-model-config）：每个登录用户自己的配置，保存即生效 -->
+    <div v-if="authState.viewer" class="card">
+      <div class="card-head" style="margin-bottom: 4px;">
+        <div class="card-title">模型接入</div>
+        <span class="badge gray">我的配置 · 保存即生效</span>
+      </div>
+      <p style="font-size: 12.5px; color: var(--muted); margin: 0 0 14px;">
+        你的训练由你自己的模型驱动（OpenAI Chat Completions 兼容——DeepSeek / Kimi /
+        GLM / 百炼 / OpenRouter 等第三方端点都可直接接入）。未配置的字段回落实例默认或
+        .env。密钥只保存不回显（留空 = 不修改）。
+      </p>
+
+      <div class="cfg-grid">
+        <label>厂商预设</label>
+        <select v-model="mine.preset" class="input" @change="mine.onPresetChange()">
+          <option v-for="(p, key) in PRESETS" :key="key" :value="key">{{ p.label }}</option>
+        </select>
+
+        <label>API Key</label>
+        <div>
+          <input v-model="mine.llmKey" type="password" class="input" autocomplete="off" placeholder="sk-…（留空 = 不修改）" />
+          <div class="cfg-hint">{{ mine.sourceHint(mine.view?.llm?.api_key) }}</div>
+        </div>
+
+        <label>接口地址</label>
+        <div>
+          <input v-model="mine.llmBase" class="input" placeholder="https://api.deepseek.com" />
+          <div class="cfg-hint">{{ mine.sourceHint(mine.view?.llm?.base_url) }}</div>
+        </div>
+
+        <label>模型名</label>
+        <div>
+          <input v-model="mine.llmModel" class="input" placeholder="deepseek-chat" />
+          <div class="cfg-hint">{{ mine.sourceHint(mine.view?.llm?.model) }}</div>
+        </div>
+      </div>
+
+      <div class="cfg-section">
+        <div class="cfg-section-title">MinerU 云解析（PDF/Word，可选）</div>
+        <div class="cfg-grid">
+          <label>API Token</label>
+          <div>
+            <input v-model="mine.mineruToken" type="password" class="input" autocomplete="off" placeholder="Bearer token（留空 = 不修改）" />
+            <div class="cfg-hint">{{ mine.sourceHint(mine.view?.mineru?.api_token) }}</div>
+          </div>
+
+          <label>接口地址</label>
+          <div>
+            <input v-model="mine.mineruBase" class="input" placeholder="https://mineru.net/api/v4" />
+            <div class="cfg-hint">{{ mine.sourceHint(mine.view?.mineru?.base_url) }}</div>
+          </div>
+
+          <label>模型版本</label>
+          <div>
+            <select v-model="mine.mineruModel" class="input">
+              <option value="vlm">vlm（版式感知，推荐）</option>
+              <option value="pipeline">pipeline</option>
+            </select>
+            <div class="cfg-hint">{{ mine.sourceHint(mine.view?.mineru?.model_version) }}</div>
+          </div>
+
+          <label></label>
+          <label class="cfg-check">
+            <input type="checkbox" v-model="mine.mineruEnabled" />
+            启用 MinerU（关闭后 PDF/Word 一律本地解析）
+          </label>
+
+          <label></label>
+          <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
+            <button class="btn ghost sm" :disabled="mine.testing" @click="mine.test()">
+              {{ mine.testing ? '测试中…（最长 60s）' : '连接测试（真实解析 1 页 PDF）' }}
+            </button>
+            <span v-if="mine.testResult" :class="mine.testResult.ok ? 'cfg-ok' : 'cfg-err'">
+              {{ mine.testResult.ok ? '✓ ' : '✗ ' }}{{ mine.testResult.detail }}
+            </span>
+          </div>
+        </div>
+      </div>
+
+      <div style="display: flex; justify-content: flex-end; margin-top: 14px;">
+        <button class="btn primary" :disabled="mine.busy" @click="mine.save()">
+          {{ mine.busy ? '保存中…' : '保存我的模型接入' }}
+        </button>
+      </div>
+    </div>
+
+    <!-- 实例默认（管理员）：未自定义用户的兜底；可见性以 GET 成败为准 -->
+    <div v-if="canManageInstance" class="card">
+      <div class="card-head" style="margin-bottom: 4px;">
+        <div class="card-title">实例默认</div>
+        <span class="badge gray">管理员 · 兜底配置</span>
+      </div>
+      <p style="font-size: 12.5px; color: var(--muted); margin: 0 0 14px;">
+        给没有自定义模型接入的用户提供统一默认（解析顺序：我的配置 &gt; 实例默认 &gt;
+        .env）。字段留空 = 回落 .env 或内置默认。
+      </p>
+
+      <div class="cfg-grid">
+        <label>厂商预设</label>
+        <select v-model="inst.preset" class="input" @change="inst.onPresetChange()">
+          <option v-for="(p, key) in PRESETS" :key="key" :value="key">{{ p.label }}</option>
+        </select>
+
+        <label>API Key</label>
+        <div>
+          <input v-model="inst.llmKey" type="password" class="input" autocomplete="off" placeholder="sk-…（留空 = 清除覆盖）" />
+          <div class="cfg-hint">{{ inst.sourceHint(inst.view?.llm?.api_key) }}</div>
+        </div>
+
+        <label>接口地址</label>
+        <div>
+          <input v-model="inst.llmBase" class="input" placeholder="https://api.deepseek.com" />
+          <div class="cfg-hint">{{ inst.sourceHint(inst.view?.llm?.base_url) }}</div>
+        </div>
+
+        <label>模型名</label>
+        <div>
+          <input v-model="inst.llmModel" class="input" placeholder="deepseek-chat" />
+          <div class="cfg-hint">{{ inst.sourceHint(inst.view?.llm?.model) }}</div>
+        </div>
+      </div>
+
+      <div class="cfg-section">
+        <div class="cfg-section-title">MinerU 云解析（PDF/Word）</div>
+        <div class="cfg-grid">
+          <label>API Token</label>
+          <div>
+            <input v-model="inst.mineruToken" type="password" class="input" autocomplete="off" placeholder="Bearer token（留空 = 清除覆盖）" />
+            <div class="cfg-hint">{{ inst.sourceHint(inst.view?.mineru?.api_token) }}</div>
+          </div>
+
+          <label>接口地址</label>
+          <div>
+            <input v-model="inst.mineruBase" class="input" placeholder="https://mineru.net/api/v4" />
+            <div class="cfg-hint">{{ inst.sourceHint(inst.view?.mineru?.base_url) }}</div>
+          </div>
+
+          <label>模型版本</label>
+          <div>
+            <select v-model="inst.mineruModel" class="input">
+              <option value="vlm">vlm（版式感知，推荐）</option>
+              <option value="pipeline">pipeline</option>
+            </select>
+            <div class="cfg-hint">{{ inst.sourceHint(inst.view?.mineru?.model_version) }}</div>
+          </div>
+
+          <label></label>
+          <label class="cfg-check">
+            <input type="checkbox" v-model="inst.mineruEnabled" />
+            启用 MinerU（关闭后 PDF/Word 一律本地解析）
+          </label>
+
+          <label></label>
+          <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
+            <button class="btn ghost sm" :disabled="inst.testing" @click="inst.test()">
+              {{ inst.testing ? '测试中…（最长 60s）' : '连接测试（真实解析 1 页 PDF）' }}
+            </button>
+            <span v-if="inst.testResult" :class="inst.testResult.ok ? 'cfg-ok' : 'cfg-err'">
+              {{ inst.testResult.ok ? '✓ ' : '✗ ' }}{{ inst.testResult.detail }}
+            </span>
+          </div>
+        </div>
+      </div>
+
+      <div style="display: flex; justify-content: flex-end; margin-top: 14px;">
+        <button class="btn primary" :disabled="inst.busy" @click="inst.save()">
+          {{ inst.busy ? '保存中…' : '保存实例默认' }}
+        </button>
+      </div>
+    </div>
+
   </div>
 </template>
+
+<style scoped>
+/* ui-list-polish / per-user-model-config：label 左置网格，输入受控宽度 */
+.cfg-grid {
+  display: grid;
+  grid-template-columns: 150px minmax(0, 1fr);
+  gap: 10px 16px;
+  align-items: start;
+}
+.cfg-grid > label {
+  font-size: 13px;
+  color: var(--muted);
+  padding-top: 8px;
+}
+.cfg-grid :is(.input, select.input) {
+  max-width: 420px;
+  width: 100%;
+}
+.cfg-hint {
+  font-size: 12px;
+  color: var(--faint);
+  margin-top: 3px;
+}
+.cfg-section {
+  border-top: 1px solid var(--line, #e9e7e4);
+  margin-top: 16px;
+  padding-top: 14px;
+}
+.cfg-section-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted);
+  margin-bottom: 10px;
+}
+.cfg-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13.5px;
+  padding-top: 6px;
+}
+.cfg-ok { font-size: 12.5px; color: var(--ok, #448361); }
+.cfg-err { font-size: 12.5px; color: var(--danger, #eb5757); }
+</style>
